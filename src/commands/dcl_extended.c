@@ -30,9 +30,20 @@ static int PurgeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
     bool dryrun = quals->HasQualifier(quals, "DRYRUN");
     bool confirm = quals->HasQualifier(quals, "CONFIRM");
 
-    char target_dir[MAX_PATH] = ".";
+    char dir_prefix[MAX_PATH] = "";
     char pattern[MAX_PATH] = "*;*";
-    if (argc > 1 && argv[1][0] != '/') {
+    bool explicit_pattern = (argc > 1 && argv[1][0] != '/');
+    if (explicit_pattern) {
+        const char *slash = strrchr(argv[1], '\\');
+        const char *fslash = strrchr(argv[1], '/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        if (slash) {
+            size_t dlen = (size_t)(slash - argv[1] + 1);
+            if (dlen < sizeof(dir_prefix)) {
+                memcpy(dir_prefix, argv[1], dlen);
+                dir_prefix[dlen] = '\0';
+            }
+        }
         char *semi = strchr(argv[1], ';');
         if (semi) {
             CopyString(pattern, sizeof(pattern), argv[1]);
@@ -43,8 +54,8 @@ static int PurgeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
 
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(pattern, &fd);
-    if (hFind == INVALID_HANDLE_VALUE) {
-        /* Also try *.*;* */
+    if (hFind == INVALID_HANDLE_VALUE && !explicit_pattern) {
+        /* Also try *.*;* when searching current directory */
         hFind = FindFirstFileA("*.*;*", &fd);
     }
 
@@ -74,7 +85,7 @@ static int PurgeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
                             memcpy(files[count].base_name, fd.cFileName, blen);
                             files[count].base_name[blen] = '\0';
                             files[count].version = ver;
-                            CopyString(files[count].full_name, sizeof(files[count].full_name), fd.cFileName);
+                            snprintf(files[count].full_name, sizeof(files[count].full_name), "%s%s", dir_prefix, fd.cFileName);
                             ULARGE_INTEGER sz;
                             sz.LowPart = fd.nFileSizeLow;
                             sz.HighPart = fd.nFileSizeHigh;
@@ -170,19 +181,40 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
         return 1;
     }
 
-    bool ignore_case = quals->HasQualifier(quals, "IGNORE");
+    bool ignore_case = false;
     bool unified = quals->HasQualifier(quals, "UNIFIED");
     const char *ign_val = GetQualifierValueByPrefix(quals, "IGNORE");
-    if (ign_val && _stricmp(ign_val, "CASE") == 0) ignore_case = true;
+    if (ign_val && (!ign_val[0] || _stricmp(ign_val, "CASE") == 0)) ignore_case = true;
+
+    int max_diffs = 20;
+    const char *md_val = GetQualifierValueByPrefix(quals, "MAXIMUM_DIFFERENCES");
+    if (md_val && md_val[0]) {
+        int parsed = atoi(md_val);
+        if (parsed > 0) max_diffs = parsed;
+    }
+
+    FILE *out = stdout;
+    bool close_out = false;
+    const char *out_val = GetQualifierValueByPrefix(quals, "OUTPUT");
+    if (out_val && out_val[0]) {
+        out = fopen(out_val, "w");
+        if (!out) {
+            fclose(f1);
+            fclose(f2);
+            ctx->PrintStatus(ctx, 'E', "OPENOUT", "Unable to open DIFFERENCE output file");
+            return 1;
+        }
+        close_out = true;
+    }
 
     char line1[WCL_MAX_INPUT], line2[WCL_MAX_INPUT];
     int line_num = 0;
     int diff_sections = 0;
 
     if (unified) {
-        printf("--- %s\n+++ %s\n", argv[1], argv[2]);
+        fprintf(out, "--- %s\n+++ %s\n", argv[1], argv[2]);
     } else {
-        printf("\n************\nFile 1: %s\n******\nFile 2: %s\n************\n\n", argv[1], argv[2]);
+        fprintf(out, "\n************\nFile 1: %s\n******\nFile 2: %s\n************\n\n", argv[1], argv[2]);
     }
 
     while (1) {
@@ -194,24 +226,24 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
         if (!r1 || !r2 || (ignore_case ? _stricmp(line1, line2) : strcmp(line1, line2)) != 0) {
             diff_sections++;
             if (unified) {
-                printf("@@ -%d,%d +%d,%d @@\n", line_num, r1 ? 1 : 0, line_num, r2 ? 1 : 0);
+                fprintf(out, "@@ -%d,%d +%d,%d @@\n", line_num, r1 ? 1 : 0, line_num, r2 ? 1 : 0);
                 if (r1) {
                     size_t l = strlen(line1);
-                    printf("-%s%s", line1, (l > 0 && line1[l - 1] == '\n') ? "" : "\n");
+                    fprintf(out, "-%s%s", line1, (l > 0 && line1[l - 1] == '\n') ? "" : "\n");
                 }
                 if (r2) {
                     size_t l = strlen(line2);
-                    printf("+%s%s", line2, (l > 0 && line2[l - 1] == '\n') ? "" : "\n");
+                    fprintf(out, "+%s%s", line2, (l > 0 && line2[l - 1] == '\n') ? "" : "\n");
                 }
             } else {
-                printf("************\nFile 1: %s (line %d):\n", argv[1], line_num);
-                if (r1) printf("  %s", line1); else printf("  <end-of-file>\n");
-                printf("******\nFile 2: %s (line %d):\n", argv[2], line_num);
-                if (r2) printf("  %s", line2); else printf("  <end-of-file>\n");
-                printf("************\n");
+                fprintf(out, "************\nFile 1: %s (line %d):\n", argv[1], line_num);
+                if (r1) fprintf(out, "  %s", line1); else fprintf(out, "  <end-of-file>\n");
+                fprintf(out, "******\nFile 2: %s (line %d):\n", argv[2], line_num);
+                if (r2) fprintf(out, "  %s", line2); else fprintf(out, "  <end-of-file>\n");
+                fprintf(out, "************\n");
             }
-            if (diff_sections >= 20) {
-                printf("%%DIFF-I-MAXDIFF, Maximum differences reached; comparison stopped\n");
+            if (diff_sections >= max_diffs) {
+                fprintf(out, "%%DIFF-I-MAXDIFF, Maximum differences reached; comparison stopped\n");
                 break;
             }
         }
@@ -219,7 +251,8 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
 
     fclose(f1);
     fclose(f2);
-    if (!unified) printf("Number of difference sections found: %d\n\n", diff_sections);
+    if (!unified) fprintf(out, "Number of difference sections found: %d\n\n", diff_sections);
+    if (close_out) fclose(out);
     return diff_sections > 0 ? 1 : 0;
 }
 
@@ -238,11 +271,18 @@ static const char* DifferenceCmd_GetHelp(ICommand *self) {
 typedef struct DumpCommand { struct ICommand base; } DumpCommand;
 
 static int DumpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
-    (void)self; (void)quals;
+    (void)self;
     if (argc < 2) {
         ctx->PrintStatus(ctx, 'E', "INSFARG", "File specification required: DUMP file");
         return 1;
     }
+
+    bool only_ascii = quals->HasQualifier(quals, "ASCII") && !quals->HasQualifier(quals, "HEX");
+    bool only_hex = quals->HasQualifier(quals, "HEX") && !quals->HasQualifier(quals, "ASCII");
+    bool longword = quals->HasQualifier(quals, "LONGWORD");
+    bool show_blocks = quals->HasQualifier(quals, "BLOCKS");
+    bool show_records = quals->HasQualifier(quals, "RECORDS");
+    (void)quals->HasQualifier(quals, "BYTE");
 
     FILE *f = fopen(argv[1], "rb");
     if (!f) {
@@ -254,40 +294,102 @@ static int DumpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
+    if (size < 0) {
+        fclose(f);
+        ctx->PrintStatus(ctx, 'E', "READFAIL", "Unable to determine file size for DUMP");
+        return 1;
+    }
     fseek(f, 0, SEEK_SET);
+
+    FILE *out = stdout;
+    bool close_out = false;
+    const char *out_val = GetQualifierValueByPrefix(quals, "OUTPUT");
+    if (out_val && out_val[0]) {
+        out = fopen(out_val, "w");
+        if (!out) {
+            fclose(f);
+            ctx->PrintStatus(ctx, 'E', "OPENOUT", "Unable to open DUMP output file");
+            return 1;
+        }
+        close_out = true;
+    }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
     const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
 
-    printf("\nDump of file %s on %02d-%s-%04d %02d:%02d:%02d\n",
+    fprintf(out, "\nDump of file %s on %02d-%s-%04d %02d:%02d:%02d\n",
         argv[1], st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond);
-    printf("File Size: %.2f KB (%ld Blocks)\n\n", (double)size / 1024.0, (size + 511) / 512);
+    fprintf(out, "File Size: %.2f KB (%ld Blocks)\n\n", (double)size / 1024.0, (size + 511) / 512);
+
+    if (show_records) {
+        char rec[WCL_MAX_INPUT];
+        int rnum = 0;
+        while (fgets(rec, sizeof(rec), f)) {
+            rnum++;
+            size_t rlen = strlen(rec);
+            while (rlen > 0 && (rec[rlen - 1] == '\r' || rec[rlen - 1] == '\n')) rec[--rlen] = '\0';
+            fprintf(out, "Record %d (%zu bytes): %s\n", rnum, rlen, rec);
+            if (rnum >= 128) {
+                fprintf(out, "\n ... (truncated at 128 records)\n");
+                break;
+            }
+        }
+        fprintf(out, "\n");
+        fclose(f);
+        if (close_out) fclose(out);
+        return 0;
+    }
 
     unsigned char buf[16];
     size_t offset = 0;
     size_t n = 0;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        printf(" %08lX  ", (unsigned long)offset);
-        for (size_t i = 0; i < 16; ++i) {
-            if (i < n) printf("%02X ", buf[i]);
-            else printf("   ");
-            if (i == 7) printf(" ");
+        if (show_blocks && (offset % 512) == 0) {
+            fprintf(out, "Virtual block number %lu (0x%08lX)\n",
+                (unsigned long)(offset / 512 + 1), (unsigned long)offset);
         }
-        printf(" ");
-        for (size_t i = 0; i < n; ++i) {
-            char c = (char)buf[i];
-            putchar((c >= 32 && c < 127) ? c : '.');
+        fprintf(out, " %08lX  ", (unsigned long)offset);
+        if (!only_ascii) {
+            if (longword) {
+                for (size_t i = 0; i < 16; i += 4) {
+                    if (i + 3 < n) {
+                        uint32_t lw = 0;
+                        memcpy(&lw, buf + i, 4);
+                        fprintf(out, "%08X ", lw);
+                    } else if (i < n) {
+                        uint32_t lw = 0;
+                        memcpy(&lw, buf + i, n - i);
+                        fprintf(out, "%08X ", lw);
+                    } else {
+                        fprintf(out, "         ");
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < 16; ++i) {
+                    if (i < n) fprintf(out, "%02X ", buf[i]);
+                    else fprintf(out, "   ");
+                    if (i == 7) fprintf(out, " ");
+                }
+            }
+            fprintf(out, " ");
         }
-        putchar('\n');
+        if (!only_hex) {
+            for (size_t i = 0; i < n; ++i) {
+                char c = (char)buf[i];
+                fputc((c >= 32 && c < 127) ? c : '.', out);
+            }
+        }
+        fputc('\n', out);
         offset += n;
         if (offset >= 4096) {
-            printf("\n ... (display truncated at 4096 bytes; full file is %ld bytes)\n", size);
+            fprintf(out, "\n ... (display truncated at 4096 bytes; full file is %ld bytes)\n", size);
             break;
         }
     }
-    putchar('\n');
+    fputc('\n', out);
     fclose(f);
+    if (close_out) fclose(out);
     return 0;
 }
 
@@ -318,13 +420,46 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
     bool incremental = quals->HasQualifier(quals, "INCREMENTAL");
     bool record = quals->HasQualifier(quals, "RECORD");
     bool saveset = quals->HasQualifier(quals, "SAVE_SET") || quals->HasQualifier(quals, "SAVESET");
+    bool image = quals->HasQualifier(quals, "IMAGE");
+    bool fast = quals->HasQualifier(quals, "FAST");
+    const char *since_str = GetQualifierValueByPrefix(quals, "SINCE");
+    ULARGE_INTEGER since_ft = {0};
+    bool has_since = false;
+    if (since_str && since_str[0]) {
+        int yr = 0, mo = 0, dy = 0;
+        if (sscanf(since_str, "%d-%d-%d", &yr, &mo, &dy) == 3 && yr >= 1601 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+            SYSTEMTIME sst = {0};
+            sst.wYear = (WORD)yr; sst.wMonth = (WORD)mo; sst.wDay = (WORD)dy;
+            FILETIME ft = {0};
+            if (SystemTimeToFileTime(&sst, &ft)) {
+                since_ft.LowPart = ft.dwLowDateTime;
+                since_ft.HighPart = ft.dwHighDateTime;
+                has_since = true;
+            }
+        }
+    }
 
     if (dryrun) {
-        printf("%%WCL-I-DRYRUN, DRYRUN: would backup %s to %s%s%s\n",
+        printf("%%WCL-I-DRYRUN, DRYRUN: would backup %s to %s%s%s%s%s\n",
             argv[1], argv[2],
             saveset ? " [save-set archive]" : "",
-            incremental ? " [incremental]" : "");
+            incremental ? " [incremental]" : "",
+            image ? " [image]" : "",
+            fast ? " [fast]" : "");
         return 0;
+    }
+
+    if (saveset) {
+        char cmd[WCL_MAX_INPUT];
+        CopyString(cmd, sizeof(cmd), "tar.exe -a -c -f ");
+        AppendWindowsArgument(cmd, sizeof(cmd), argv[2]);
+        AppendString(cmd, sizeof(cmd), " ");
+        AppendWindowsArgument(cmd, sizeof(cmd), argv[1]);
+        int rc = LaunchExternalApplication(ctx, cmd);
+        if (rc == 0) {
+            printf("%%BACKUP-S-SAVESET, Save-set archive created: %s\n", argv[2]);
+        }
+        return rc;
     }
 
     WIN32_FIND_DATAA fd;
@@ -351,6 +486,7 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
 
     int files_processed = 0;
     int files_skipped = 0;
+    int verify_mismatches = 0;
     unsigned long long bytes_copied = 0;
 
     do {
@@ -362,6 +498,15 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
                 files_skipped++;
                 continue;
             }
+            if (has_since) {
+                ULARGE_INTEGER mtime;
+                mtime.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                mtime.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                if (mtime.QuadPart < since_ft.QuadPart) {
+                    files_skipped++;
+                    continue;
+                }
+            }
 
             char dest_path[MAX_PATH];
             DWORD dest_attr = GetFileAttributesA(argv[2]);
@@ -369,6 +514,19 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
                 snprintf(dest_path, sizeof(dest_path), "%s\\%s", argv[2], fd.cFileName);
             } else {
                 CopyString(dest_path, sizeof(dest_path), argv[2]);
+            }
+
+            if (fast && !verify) {
+                WIN32_FIND_DATAA dfd;
+                HANDLE hD = FindFirstFileA(dest_path, &dfd);
+                if (hD != INVALID_HANDLE_VALUE) {
+                    FindClose(hD);
+                    if (dfd.nFileSizeLow == fd.nFileSizeLow && dfd.nFileSizeHigh == fd.nFileSizeHigh &&
+                        CompareFileTime(&fd.ftLastWriteTime, &dfd.ftLastWriteTime) <= 0) {
+                        files_skipped++;
+                        continue;
+                    }
+                }
             }
 
             if (confirm) {
@@ -389,6 +547,7 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
                     FindClose(hDest);
                     if (fd.nFileSizeLow != dest_fd.nFileSizeLow || fd.nFileSizeHigh != dest_fd.nFileSizeHigh) {
                         printf("%%BACKUP-W-VERIFYMIS, File size mismatch for %s\n", fd.cFileName);
+                        verify_mismatches++;
                     } else {
                         files_processed++;
                         if (log) printf("%%BACKUP-I-VERIFIED, %s matches %s\n", src_file, dest_path);
@@ -418,6 +577,12 @@ static int BackupCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
     FindClose(hFind);
 
     if (verify) {
+        if (verify_mismatches > 0) {
+            printf("%%BACKUP-W-VERIFYDIFF, Verified %d file%s (%d difference%s found)\n",
+                files_processed, files_processed == 1 ? "" : "s",
+                verify_mismatches, verify_mismatches == 1 ? "" : "s");
+            return 1;
+        }
         printf("%%BACKUP-S-VERIFYOK, Verified %d file%s (0 differences found)\n",
             files_processed, files_processed == 1 ? "" : "s");
     } else {
@@ -629,21 +794,23 @@ static int StartCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
     const char *target = argc > 1 ? argv[1] : NULL;
     bool is_service = quals->HasQualifier(quals, "SERVICE");
     bool is_queue = quals->HasQualifier(quals, "QUEUE");
+    bool confirm = quals->HasQualifier(quals, "CONFIRM");
 
-    if (is_queue || (!is_service && target && MatchesPrefix(target, "QUEUE"))) {
-        printf("%%START-S-STARTED, Windows Print and Batch Queue Manager started\n");
-        return 0;
-    }
-
-    if (!target && !is_service) {
+    if (!target && !is_service && !is_queue) {
         ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: START /SERVICE <service-name> or START /QUEUE");
         return 1;
     }
 
-    const char *svc_name = target ? target : "Spooler";
+    const char *svc_name = (is_queue || (!is_service && target && MatchesPrefix(target, "QUEUE")))
+        ? (target && !MatchesPrefix(target, "QUEUE") ? target : "Spooler")
+        : (target ? target : "Spooler");
     if (quals->HasQualifier(quals, "DRYRUN")) {
         printf("%%WCL-I-DRYRUN, DRYRUN: would start %s %s\n", is_queue ? "queue" : "service", svc_name);
         return 0;
+    }
+    if (confirm) {
+        int confirmed = ConfirmMutation(ctx, is_queue ? "Start queue service" : "Start service", svc_name);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
     }
     SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
     if (!scm) {
@@ -657,6 +824,16 @@ static int StartCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         snprintf(msg, sizeof(msg), "Unable to open Windows service %s", svc_name);
         ctx->PrintStatus(ctx, 'E', "NOSUCHSVC", msg);
         return 1;
+    }
+    bool is_force = quals->HasQualifier(quals, "FORCE");
+    SERVICE_STATUS sstat;
+    if (is_force && QueryServiceStatus(svc, &sstat) && sstat.dwCurrentState == SERVICE_PAUSED) {
+        if (ControlService(svc, SERVICE_CONTROL_CONTINUE, &sstat)) {
+            printf("%%START-S-STARTED, Windows service %s resumed successfully\n", svc_name);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 0;
+        }
     }
     if (!StartServiceA(svc, 0, NULL)) {
         DWORD err = GetLastError();
@@ -744,6 +921,24 @@ static int ShutdownCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, 
     }
     safe_reason[rlen] = '\0';
 
+    if (poweroff && !reboot && delay == 0) {
+        HANDLE hTok = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) {
+            TOKEN_PRIVILEGES tp;
+            ZeroMemory(&tp, sizeof(tp));
+            if (LookupPrivilegeValueA(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges(hTok, FALSE, &tp, 0, NULL, NULL);
+            }
+            CloseHandle(hTok);
+        }
+        if (ExitWindowsEx(EWX_POWEROFF | (force ? EWX_FORCE : 0), SHTDN_REASON_MAJOR_OTHER)) {
+            printf("%%SHUTDOWN-I-REQUESTED, Windows power off sequence initiated\n");
+            return 0;
+        }
+    }
+
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "shutdown.exe /%c /t %d /c \"%s\"%s",
         reboot ? 'r' : 's', delay, safe_reason, force ? " /f" : "");
@@ -798,6 +993,51 @@ static int ReplyCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
     printf("Message from user %s on %s\n", user, node);
     printf("%s\n\n", argv[1]);
+
+    bool send_all = quals->HasQualifier(quals, "ALL");
+    const char *target_user = GetQualifierValueByPrefix(quals, "USER");
+    if (send_all || (target_user && target_user[0])) {
+        HMODULE hWts = LoadLibraryA("wtsapi32.dll");
+        if (hWts) {
+            typedef struct { DWORD SessionId; LPSTR pWinStationName; DWORD State; } WTS_SESSION_INFOA_LOCAL;
+            typedef BOOL (WINAPI *WTSEnumFn)(HANDLE, DWORD, DWORD, WTS_SESSION_INFOA_LOCAL**, DWORD*);
+            typedef BOOL (WINAPI *WTSQueryFn)(HANDLE, DWORD, int, LPSTR*, DWORD*);
+            typedef VOID (WINAPI *WTSFreeFn)(PVOID);
+            typedef BOOL (WINAPI *WTSSendMsgFn)(HANDLE, DWORD, LPSTR, DWORD, LPSTR, DWORD, DWORD, DWORD, DWORD*, BOOL);
+            WTSEnumFn pEnum = (WTSEnumFn)GetProcAddress(hWts, "WTSEnumerateSessionsA");
+            WTSQueryFn pQuery = (WTSQueryFn)GetProcAddress(hWts, "WTSQuerySessionInformationA");
+            WTSFreeFn pFree = (WTSFreeFn)GetProcAddress(hWts, "WTSFreeMemory");
+            WTSSendMsgFn pSend = (WTSSendMsgFn)GetProcAddress(hWts, "WTSSendMessageA");
+            if (pEnum && pQuery && pFree && pSend) {
+                WTS_SESSION_INFOA_LOCAL *sessions = NULL;
+                DWORD scount = 0, sent = 0;
+                if (pEnum(NULL, 0, 1, &sessions, &scount) && sessions) {
+                    char title[] = "WCL OPCOM Message";
+                    for (DWORD i = 0; i < scount; ++i) {
+                        if (sessions[i].State != 0) continue; /* WTSActive == 0 */
+                        bool match = send_all;
+                        if (!match && target_user && target_user[0]) {
+                            LPSTR suser = NULL; DWORD slen = 0;
+                            if (pQuery(NULL, sessions[i].SessionId, 5 /* WTSUserName */, &suser, &slen) && suser) {
+                                if (_stricmp(suser, target_user) == 0) match = true;
+                                pFree(suser);
+                            }
+                        }
+                        if (match) {
+                            DWORD resp = 0;
+                            if (pSend(NULL, sessions[i].SessionId, title, (DWORD)strlen(title),
+                                argv[1], (DWORD)strlen(argv[1]), MB_OK | MB_ICONINFORMATION, 5, &resp, FALSE)) {
+                                sent++;
+                            }
+                        }
+                    }
+                    pFree(sessions);
+                }
+                if (sent > 0) printf("%%REPLY-S-SENT, Delivered OPCOM message to %lu session(s)\n", (unsigned long)sent);
+            }
+            FreeLibrary(hWts);
+        }
+    }
     return 0;
 }
 
@@ -944,20 +1184,26 @@ typedef struct ConvertCommand { struct ICommand base; } ConvertCommand;
 
 static int ConvertCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
-    if (argc < 3) {
-        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: CONVERT input-spec output-spec");
+    const char *out_qual = GetQualifierValueByPrefix(quals, "OUTPUT");
+    const char *in_path = (argc >= 2) ? argv[1] : NULL;
+    const char *out_path = (out_qual && out_qual[0]) ? out_qual : (argc >= 3 ? argv[2] : NULL);
+    if (!in_path || !out_path) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: CONVERT input-spec output-spec (or /OUTPUT=file)");
         return 1;
     }
     bool to_lf = false;
     const char *fmt = GetQualifierValueByPrefix(quals, "FORMAT");
     if (fmt && _stricmp(fmt, "LF") == 0) to_lf = true;
+    const char *enc = GetQualifierValueByPrefix(quals, "ENCODING");
+    bool to_ascii = (enc && _stricmp(enc, "ASCII") == 0);
+    bool log = quals->HasQualifier(quals, "LOG");
 
-    FILE *fin = fopen(argv[1], "rb");
+    FILE *fin = fopen(in_path, "rb");
     if (!fin) {
         ctx->PrintStatus(ctx, 'E', "OPENIN", "Unable to open input file for CONVERT");
         return 1;
     }
-    FILE *fout = fopen(argv[2], "wb");
+    FILE *fout = fopen(out_path, "wb");
     if (!fout) {
         fclose(fin);
         ctx->PrintStatus(ctx, 'E', "OPENOUT", "Unable to open output file for CONVERT");
@@ -967,6 +1213,7 @@ static int ConvertCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     int records = 0;
     int c;
     while ((c = fgetc(fin)) != EOF) {
+        if (to_ascii && c > 0x7F) c = '?';
         if (c == '\r') {
             int next = fgetc(fin);
             if (next == '\n') {
@@ -975,7 +1222,7 @@ static int ConvertCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
                 records++;
             } else {
                 fputc('\r', fout);
-                if (next != EOF) fputc(next, fout);
+                if (next != EOF) fputc((to_ascii && next > 0x7F) ? '?' : next, fout);
             }
         } else if (c == '\n') {
             if (to_lf) fputc('\n', fout);
@@ -990,8 +1237,10 @@ static int ConvertCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     fclose(fin);
     fclose(fout);
 
-    printf("%%CONVERT-S-CONVERTED, %d records converted to %s (%.2f KB)\n",
-        records, argv[2], (double)out_size / 1024.0);
+    if (log || !out_qual) {
+        printf("%%CONVERT-S-CONVERTED, %d records converted to %s (%.2f KB)\n",
+            records, out_path, (double)out_size / 1024.0);
+    }
     return 0;
 }
 
@@ -1131,11 +1380,15 @@ static const char* AnalyzeCmd_GetHelp(ICommand *self) {
 typedef struct UnlockCommand { struct ICommand base; } UnlockCommand;
 
 static int UnlockCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
-    (void)self; (void)quals;
+    (void)self;
     if (argc < 2) {
         ctx->PrintStatus(ctx, 'E', "INSFARG", "File specification required: UNLOCK file");
         return 1;
     }
+    bool do_release = quals->HasQualifier(quals, "RELEASE");
+    bool do_kill = quals->HasQualifier(quals, "KILL");
+    bool log = quals->HasQualifier(quals, "LOG");
+
     HANDLE hFile = CreateFileA(argv[1], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (hFile != INVALID_HANDLE_VALUE) {
         CloseHandle(hFile);
@@ -1145,7 +1398,75 @@ static int UnlockCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
     DWORD err = GetLastError();
     if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
         printf("%%UNLOCK-W-FILELOCKED, File %s is locked by another active process\n", argv[1]);
-        return 0;
+        if (do_release || do_kill || log) {
+            HMODULE hRm = LoadLibraryA("rstrtmgr.dll");
+            if (hRm) {
+                typedef struct { DWORD dwProcessId; FILETIME ProcessStartTime; } RM_UNIQUE_PROCESS_L;
+                typedef struct {
+                    RM_UNIQUE_PROCESS_L Process;
+                    WCHAR strAppName[256];
+                    WCHAR strServiceShortName[64];
+                    int ApplicationType;
+                    ULONG AppStatus;
+                    DWORD TSSessionId;
+                    BOOL bRestartable;
+                } RM_PROCESS_INFO_L;
+                typedef DWORD (WINAPI *RmStartFn)(DWORD*, DWORD, WCHAR[]);
+                typedef DWORD (WINAPI *RmRegFn)(DWORD, UINT, LPCWSTR[], UINT, RM_UNIQUE_PROCESS_L[], UINT, LPCWSTR[]);
+                typedef DWORD (WINAPI *RmListFn)(DWORD, UINT*, UINT*, RM_PROCESS_INFO_L[], LPDWORD);
+                typedef DWORD (WINAPI *RmShutFn)(DWORD, ULONG, PVOID);
+                typedef DWORD (WINAPI *RmEndFn)(DWORD);
+                RmStartFn pStart = (RmStartFn)GetProcAddress(hRm, "RmStartSession");
+                RmRegFn pReg = (RmRegFn)GetProcAddress(hRm, "RmRegisterResources");
+                RmListFn pList = (RmListFn)GetProcAddress(hRm, "RmGetList");
+                RmShutFn pShut = (RmShutFn)GetProcAddress(hRm, "RmShutdown");
+                RmEndFn pEnd = (RmEndFn)GetProcAddress(hRm, "RmEndSession");
+                DWORD session = 0;
+                WCHAR skey[64] = {0};
+                if (pStart && pReg && pList && pEnd && pStart(&session, 0, skey) == ERROR_SUCCESS) {
+                    WCHAR wpath[MAX_PATH] = {0};
+                    MultiByteToWideChar(CP_ACP, 0, argv[1], -1, wpath, MAX_PATH);
+                    LPCWSTR files[1] = { wpath };
+                    if (pReg(session, 1, files, 0, NULL, 0, NULL) == ERROR_SUCCESS) {
+                        UINT needed = 0, count = 16;
+                        DWORD reason = 0;
+                        RM_PROCESS_INFO_L infos[16];
+                        DWORD lr = pList(session, &needed, &count, infos, &reason);
+                        if (lr == ERROR_SUCCESS && count > 0) {
+                            for (UINT i = 0; i < count; ++i) {
+                                DWORD lpid = infos[i].Process.dwProcessId;
+                                printf("  Locking PID %lu (%ls)\n", (unsigned long)lpid, infos[i].strAppName);
+                                if (do_kill) {
+                                    HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, lpid);
+                                    if (hp) {
+                                        if (TerminateProcess(hp, 1)) {
+                                            printf("%%UNLOCK-S-KILLED, Terminated locking PID %lu\n", (unsigned long)lpid);
+                                        }
+                                        CloseHandle(hp);
+                                    }
+                                }
+                            }
+                            if (do_release && !do_kill && pShut) {
+                                if (pShut(session, 0 /* RmForceShutdown=1 */, NULL) == ERROR_SUCCESS) {
+                                    printf("%%UNLOCK-S-RELEASED, Released lock holders for %s\n", argv[1]);
+                                    pEnd(session);
+                                    FreeLibrary(hRm);
+                                    return 0;
+                                }
+                            }
+                            if (do_kill) {
+                                pEnd(session);
+                                FreeLibrary(hRm);
+                                return 0;
+                            }
+                        }
+                    }
+                    pEnd(session);
+                }
+                FreeLibrary(hRm);
+            }
+        }
+        return 1;
     }
     printf("%%UNLOCK-I-ACCESSIBLE, Lock state verified for %s\n", argv[1]);
     return 0;
@@ -1198,13 +1519,26 @@ static int SynchronizeCmd_Execute(ICommand *self, ExecutionContext *ctx, int arg
 
     HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            ctx->PrintStatus(ctx, 'E', "NOPRIV", "Access denied opening target process");
+            return 1;
+        }
         printf("%%SYNCHRONIZE-I-ALREADY, Process %lu already completed or terminated\n", (unsigned long)pid);
         return 0;
     }
 
     DWORD timeout = 60000;
     const char *tval = GetQualifierValueByPrefix(quals, "TIMEOUT");
-    if (tval && tval[0]) timeout = (DWORD)atol(tval) * 1000;
+    if (tval && tval[0]) {
+        long tsec = atol(tval);
+        if (tsec < 0) {
+            CloseHandle(hProc);
+            ctx->PrintStatus(ctx, 'E', "IVQUAL", "/TIMEOUT requires a non-negative integer value");
+            return 1;
+        }
+        timeout = (DWORD)tsec * 1000;
+    }
 
     DWORD res = WaitForSingleObject(hProc, timeout);
     DWORD exit_code = 0;
@@ -1224,10 +1558,10 @@ static int SynchronizeCmd_Execute(ICommand *self, ExecutionContext *ctx, int arg
             }
         }
         ctx->last_status = exit_code;
-    } else {
-        printf("%%SYNCHRONIZE-W-TIMEOUT, Wait timed out for process %lu\n", (unsigned long)pid);
+        return 0;
     }
-    return 0;
+    printf("%%SYNCHRONIZE-W-TIMEOUT, Wait timed out for process %lu\n", (unsigned long)pid);
+    return 1;
 }
 
 static const char* SynchronizeCmd_GetVerb(ICommand *self) { (void)self; return "SYNCHRONIZE"; }
@@ -1443,28 +1777,63 @@ static int PingCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         return 1;
     }
 
-    HANDLE hFile = pCreate();
-    char send_data[32] = "WCL DCL Network Ping Packet";
-    char reply_buf[1024];
+    DWORD ping_timeout = 2000;
+    const char *tval = GetQualifierValueByPrefix(quals, "TIMEOUT");
+    if (tval && tval[0]) {
+        long tv = atol(tval);
+        if (tv > 0) ping_timeout = (DWORD)tv;
+    }
 
-    printf("\nPING %s: 32 data bytes\n", host);
+    int buf_size = 32;
+    const char *bval = GetQualifierValueByPrefix(quals, "BUFFER_SIZE");
+    if (bval && bval[0]) {
+        int parsed = atoi(bval);
+        if (parsed >= 1 && parsed <= 1472) buf_size = parsed;
+    }
+
+    HANDLE hFile = pCreate();
+    if (hFile == INVALID_HANDLE_VALUE) {
+        FreeLibrary(hIcmp);
+        WSACleanup();
+        ctx->PrintStatus(ctx, 'E', "NOICMP", "Unable to open ICMP echo handle");
+        return 1;
+    }
+    char *send_data = (char*)calloc(1, (size_t)buf_size);
+    DWORD reply_size = (DWORD)buf_size + 512;
+    char *reply_buf = (char*)calloc(1, reply_size);
+    if (!send_data || !reply_buf) {
+        free(send_data);
+        free(reply_buf);
+        pClose(hFile);
+        FreeLibrary(hIcmp);
+        WSACleanup();
+        ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory allocating ICMP buffers");
+        return 1;
+    }
+    const char *payload = "WCL DCL Network Ping Packet";
+    size_t plen = strlen(payload);
+    memcpy(send_data, payload, plen < (size_t)buf_size ? plen : (size_t)buf_size);
+
+    printf("\nPING %s: %d data bytes\n", host, buf_size);
     int received = 0;
     DWORD min_t = 999999, max_t = 0, total_t = 0;
 
     for (int i = 0; i < count; ++i) {
-        DWORD replies = pSend(hFile, ip, send_data, sizeof(send_data), NULL, reply_buf, sizeof(reply_buf), 2000);
+        DWORD replies = pSend(hFile, ip, send_data, (WORD)buf_size, NULL, reply_buf, reply_size, ping_timeout);
         if (replies > 0) {
             received++;
             DWORD rtt = *(DWORD*)(reply_buf + 8);
             if (rtt < min_t) min_t = rtt;
             if (rtt > max_t) max_t = rtt;
             total_t += rtt;
-            printf("  Reply from %s: bytes=32 time=%lums\n", host, (unsigned long)rtt);
+            printf("  Reply from %s: bytes=%d time=%lums\n", host, buf_size, (unsigned long)rtt);
         } else {
             printf("  Request timed out.\n");
         }
         if (i < count - 1) Sleep(300);
     }
+    free(send_data);
+    free(reply_buf);
     pClose(hFile);
     FreeLibrary(hIcmp);
     WSACleanup();
@@ -1478,7 +1847,7 @@ static int PingCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
     } else {
         putchar('\n');
     }
-    return 0;
+    return received > 0 ? 0 : 1;
 }
 
 static const char* PingCmd_GetVerb(ICommand *self) { (void)self; return "PING"; }
@@ -1495,42 +1864,95 @@ static const char* PingCmd_GetHelp(ICommand *self) {
 typedef struct ProductCommand { struct ICommand base; } ProductCommand;
 
 static int ProductCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
-    (void)self; (void)ctx; (void)argc; (void)argv; (void)quals;
+    (void)self;
+    const char *action = (argc > 1 && argv[1][0] != '/') ? argv[1] : "SHOW";
+    bool patches = quals->HasQualifier(quals, "PATCHES");
+
+    if (MatchesPrefix(action, "INSTALL") || quals->HasQualifier(quals, "INSTALL")) {
+        const char *pkg = (argc > 2) ? argv[2] : (argc > 1 && !MatchesPrefix(argv[1], "INSTALL") ? argv[1] : NULL);
+        if (!pkg) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: PRODUCT INSTALL <package-id-or-msi>");
+            return 1;
+        }
+        char cmd[WCL_MAX_INPUT];
+        size_t plen = strlen(pkg);
+        if (plen > 4 && _stricmp(pkg + plen - 4, ".msi") == 0) {
+            CopyString(cmd, sizeof(cmd), "msiexec.exe /i ");
+            AppendWindowsArgument(cmd, sizeof(cmd), pkg);
+        } else {
+            CopyString(cmd, sizeof(cmd), "winget.exe install --id ");
+            AppendWindowsArgument(cmd, sizeof(cmd), pkg);
+        }
+        return LaunchExternalApplication(ctx, cmd);
+    }
+
+    if (MatchesPrefix(action, "DELETE") || quals->HasQualifier(quals, "DELETE")) {
+        const char *pkg = (argc > 2) ? argv[2] : (argc > 1 && !MatchesPrefix(argv[1], "DELETE") ? argv[1] : NULL);
+        if (!pkg) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: PRODUCT DELETE <package-id-or-msi>");
+            return 1;
+        }
+        char cmd[WCL_MAX_INPUT];
+        size_t plen = strlen(pkg);
+        if (plen > 4 && _stricmp(pkg + plen - 4, ".msi") == 0) {
+            CopyString(cmd, sizeof(cmd), "msiexec.exe /x ");
+            AppendWindowsArgument(cmd, sizeof(cmd), pkg);
+        } else {
+            CopyString(cmd, sizeof(cmd), "winget.exe uninstall --id ");
+            AppendWindowsArgument(cmd, sizeof(cmd), pkg);
+        }
+        return LaunchExternalApplication(ctx, cmd);
+    }
+
     printf("\n--------------------------------------------------------------------------\n");
     printf("PRODUCT                 VERSION         PUBLISHER               STATUS\n");
     printf("----------------------  --------------  ----------------------  ----------\n");
 
-    HKEY hKey;
+    struct { HKEY root; REGSAM view; } hives[3] = {
+        { HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY },
+        { HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY },
+        { HKEY_CURRENT_USER,  KEY_READ }
+    };
     int count = 0;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+    for (int h = 0; h < 3; ++h) {
+        HKEY hKey;
+        if (RegOpenKeyExA(hives[h].root, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, hives[h].view, &hKey) != ERROR_SUCCESS)
+            continue;
         char subkey[256];
         DWORD index = 0;
-        while (count < 20 && RegEnumKeyA(hKey, index++, subkey, sizeof(subkey)) == ERROR_SUCCESS) {
+        while (RegEnumKeyA(hKey, index++, subkey, sizeof(subkey)) == ERROR_SUCCESS) {
             HKEY hSub;
-            if (RegOpenKeyExA(hKey, subkey, 0, KEY_READ, &hSub) == ERROR_SUCCESS) {
+            if (RegOpenKeyExA(hKey, subkey, 0, hives[h].view, &hSub) == ERROR_SUCCESS) {
                 char name[128] = "";
-                char ver[64] = "1.0";
-                char pub[64] = "Microsoft";
+                char ver[64] = "-";
+                char pub[64] = "-";
+                char reltype[64] = "";
                 DWORD sz = sizeof(name);
                 if (RegQueryValueExA(hSub, "DisplayName", NULL, NULL, (LPBYTE)name, &sz) == ERROR_SUCCESS && name[0]) {
-                    sz = sizeof(ver);
-                    RegQueryValueExA(hSub, "DisplayVersion", NULL, NULL, (LPBYTE)ver, &sz);
-                    sz = sizeof(pub);
-                    RegQueryValueExA(hSub, "Publisher", NULL, NULL, (LPBYTE)pub, &sz);
-                    printf("%-22.22s  %-14.14s  %-22.22s  INSTALLED\n", name, ver, pub);
-                    count++;
+                    sz = sizeof(reltype);
+                    RegQueryValueExA(hSub, "ReleaseType", NULL, NULL, (LPBYTE)reltype, &sz);
+                    bool is_patch = (strstr(name, "KB") != NULL) || (_stricmp(reltype, "Update") == 0) ||
+                                    (_stricmp(reltype, "Security Update") == 0) || (_stricmp(reltype, "Hotfix") == 0);
+                    if (patches ? is_patch : !is_patch) {
+                        sz = sizeof(ver);
+                        RegQueryValueExA(hSub, "DisplayVersion", NULL, NULL, (LPBYTE)ver, &sz);
+                        sz = sizeof(pub);
+                        RegQueryValueExA(hSub, "Publisher", NULL, NULL, (LPBYTE)pub, &sz);
+                        printf("%-22.22s  %-14.14s  %-22.22s  %s\n", name, ver, pub, patches ? "PATCH" : "INSTALLED");
+                        count++;
+                    }
                 }
                 RegCloseKey(hSub);
             }
         }
         RegCloseKey(hKey);
     }
-    if (count == 0) {
+    if (count == 0 && !patches) {
         printf("%-22s  %-14s  %-22s  INSTALLED\n", "Windows Command Language", WCL_VERSION, "PC/OpenSystems LLC");
         count++;
     }
     printf("--------------------------------------------------------------------------\n");
-    printf("Total products displayed: %d\n\n", count);
+    printf("Total %s displayed: %d\n\n", patches ? "patches" : "products", count);
     return 0;
 }
 
@@ -1553,32 +1975,67 @@ typedef struct ErrorlogCommand { struct ICommand base; } ErrorlogCommand;
 static int ErrorlogCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self; (void)ctx; (void)argc; (void)argv; (void)quals;
     const char *log_name = "System";
+    if (argc >= 2 && argv[1][0] != '/') {
+        if (MatchesPrefix(argv[1], "APPLICATION")) log_name = "Application";
+        else if (MatchesPrefix(argv[1], "SECURITY")) log_name = "Security";
+        else if (MatchesPrefix(argv[1], "SYSTEM")) log_name = "System";
+    }
     if (quals->HasQualifier(quals, "APPLICATION")) log_name = "Application";
     else if (quals->HasQualifier(quals, "SECURITY")) log_name = "Security";
+    const char *sev_filter = GetQualifierValueByPrefix(quals, "SEVERITY");
 
     HANDLE hLog = OpenEventLogA(NULL, log_name);
     if (!hLog) {
         printf("%%ERRORLOG-W-NOACCESS, Unable to open Windows %s event log\n", log_name);
-        return 0;
+        return 1;
     }
 
-    DWORD oldest = 0, count = 0;
-    GetOldestEventLogRecord(hLog, &oldest);
-    GetNumberOfEventLogRecords(hLog, &count);
+    int limit = 10;
+    const char *lim_val = GetQualifierValueByPrefix(quals, "LIMIT");
+    if (lim_val && lim_val[0]) {
+        int parsed = atoi(lim_val);
+        if (parsed > 0) limit = parsed;
+    }
 
-    SYSTEMTIME st;
-    GetLocalTime(&st);
+    BYTE buffer[65536];
+    DWORD bytes_read = 0, bytes_needed = 0;
+    int printed = 0;
     const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
 
-    printf("\n************************* EVENT LOG ENTRY *************************\n");
-    printf("Log: %-16s Record: #%-8lu      Time: %02d-%s-%04d %02d:%02d:%02d\n",
-        log_name, (unsigned long)(oldest + count - 1),
-        st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond);
-    printf("Source: Service Control Manager             Event ID: 7036\n");
-    printf("Type:   Information\n");
-    printf("Description: The Print Spooler service entered the running state.\n");
-    printf("*******************************************************************\n\n");
+    printf("\nEvent Log: %s (Latest %d)\n", log_name, limit);
+    while (printed < limit &&
+           ReadEventLogA(hLog, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0,
+                         buffer, sizeof(buffer), &bytes_read, &bytes_needed)) {
+        BYTE *ptr = buffer;
+        while (ptr < buffer + bytes_read && printed < limit) {
+            if ((size_t)(buffer + bytes_read - ptr) < sizeof(EVENTLOGRECORD)) break;
+            EVENTLOGRECORD *rec = (EVENTLOGRECORD*)ptr;
+            if (rec->Length < sizeof(EVENTLOGRECORD) || (size_t)(buffer + bytes_read - ptr) < rec->Length) break;
+            time_t t = (time_t)rec->TimeGenerated;
+            struct tm gmt;
+            char ts[32] = "unknown";
+            if (gmtime_s(&gmt, &t) == 0) {
+                snprintf(ts, sizeof(ts), "%02d-%s-%04d %02d:%02d:%02d",
+                    gmt.tm_mday, months[gmt.tm_mon % 12], gmt.tm_year + 1900,
+                    gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
+            }
+            const char *lvl = (rec->EventType == EVENTLOG_ERROR_TYPE) ? "Error" :
+                              (rec->EventType == EVENTLOG_WARNING_TYPE) ? "Warning" :
+                              (rec->EventType == EVENTLOG_AUDIT_FAILURE) ? "AuditFail" :
+                              (rec->EventType == EVENTLOG_AUDIT_SUCCESS) ? "AuditOK" : "Information";
+            if (sev_filter && sev_filter[0] && _strnicmp(lvl, sev_filter, strlen(sev_filter)) != 0) {
+                ptr += rec->Length;
+                continue;
+            }
+            const char *src = (const char*)(ptr + sizeof(EVENTLOGRECORD));
+            printf("  [%-8lu] %s  %-11s  Event %-5lu  %s\n",
+                (unsigned long)rec->RecordNumber, ts, lvl, (unsigned long)(rec->EventID & 0xFFFF), src);
+            printed++;
+            ptr += rec->Length;
+        }
+    }
     CloseEventLog(hLog);
+    printf("Total entries displayed: %d\n\n", printed);
     return 0;
 }
 
@@ -1717,18 +2174,16 @@ int ExecutePipelineLine(ExecutionContext *ctx, CommandRegistry *registry, const 
                 if (out_len > 0) {
                     if (stage_count + 1 >= stage_cap) {
                         if (stage_cap >= 128) {
-                            p += op_len;
-                            while (*p && isspace((unsigned char)*p)) p++;
-                            out_len = 0;
-                            continue;
+                            free(stages);
+                            ctx->PrintStatus(ctx, 'E', "PIPEFAIL", "Pipeline exceeds maximum stage count (128)");
+                            return 1;
                         }
                         int new_cap = stage_cap * 2;
                         PipeStage *grown = (PipeStage *)realloc(stages, (size_t)new_cap * sizeof(PipeStage));
                         if (!grown) {
-                            p += op_len;
-                            while (*p && isspace((unsigned char)*p)) p++;
-                            out_len = 0;
-                            continue;
+                            free(stages);
+                            ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory expanding pipeline stages");
+                            return 1;
                         }
                         memset(grown + stage_cap, 0, (size_t)(new_cap - stage_cap) * sizeof(PipeStage));
                         stages = grown;
@@ -1817,6 +2272,7 @@ static int RunPipelineStages(ExecutionContext *ctx, CommandRegistry *reg, PipeSt
                     CopyString(cmd_copy, sizeof(cmd_copy), stages[s].cmd);
                 }
                 if (!CreateProcessA(NULL, cmd_copy, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+                    if (s > 0 && prev_read != INVALID_HANDLE_VALUE) CloseHandle(prev_read);
                     if (s < stage_count - 1) { CloseHandle(next_read); CloseHandle(next_write); }
                     ok = false;
                     break;
@@ -2087,6 +2543,11 @@ typedef struct RecallCommand { struct ICommand base; } RecallCommand;
 
 static int RecallCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
+    if (quals->HasQualifier(quals, "ERASE")) {
+        History_Cleanup();
+        printf("%%RECALL-S-ERASED, Command history buffer erased\n");
+        return 0;
+    }
     int count = History_GetCount();
     if (count == 0) {
         printf("%%RECALL-I-EMPTY, Command history buffer is empty\n");
@@ -2455,12 +2916,28 @@ static int ExpandCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
             if (fread(ename, 1, nlen, zf) != nlen) { need_fallback = true; break; }
             ename[nlen] = '\0';
             if (xlen > 0) fseek(zf, xlen, SEEK_CUR);
-            if (strstr(ename, "..")) { fseek(zf, (long)csize, SEEK_CUR); continue; }
+            if (strstr(ename, "..") && (ename[0] == '.' || strstr(ename, "/..") || strstr(ename, "\\.."))) {
+                fseek(zf, (long)csize, SEEK_CUR);
+                continue;
+            }
+            if (ename[0] == '/' || ename[0] == '\\' || (nlen >= 2 && isalpha((unsigned char)ename[0]) && ename[1] == ':')) {
+                fseek(zf, (long)csize, SEEK_CUR);
+                continue;
+            }
             char outpath[MAX_PATH];
             snprintf(outpath, sizeof(outpath), "%s\\%s", dest, ename);
+            for (char *s = outpath; *s; ++s) { if (*s == '/') *s = '\\'; }
             if (nlen > 0 && (ename[nlen - 1] == '/' || ename[nlen - 1] == '\\')) {
                 CreateDirectoryA(outpath, NULL);
                 continue;
+            }
+            /* Ensure parent directories exist */
+            for (char *s = outpath + strlen(dest) + 1; *s; ++s) {
+                if (*s == '\\') {
+                    *s = '\0';
+                    CreateDirectoryA(outpath, NULL);
+                    *s = '\\';
+                }
             }
             unsigned char *data = csize > 0 ? (unsigned char*)malloc(csize) : NULL;
             if (csize > 0 && (!data || fread(data, 1, csize, zf) != csize)) { free(data); need_fallback = true; break; }
@@ -2590,13 +3067,24 @@ static int EncryptCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         ctx->PrintStatus(ctx, 'E', "NOMEM", "Memory allocation failed");
         return 1;
     }
-    if (plain_len > 0) fread(buf, 1, plain_len, fin);
+    if (plain_len > 0 && fread(buf, 1, plain_len, fin) != plain_len) {
+        fclose(fin);
+        free(buf);
+        ctx->PrintStatus(ctx, 'E', "READFAIL", "Unable to read full input file for encryption");
+        return 1;
+    }
     fclose(fin);
 
     const char *key = GetQualifierValueByPrefix(quals, "KEY");
     if (!key || !key[0]) key = "WCL_DEFAULT_ENCRYPT_KEY";
 
-    bool dpapi = quals->HasQualifier(quals, "DPAPI");
+    const char *alg = GetQualifierValueByPrefix(quals, "ALGORITHM");
+    bool dpapi = quals->HasQualifier(quals, "DPAPI") || (alg && _stricmp(alg, "DPAPI") == 0);
+    if (alg && alg[0] && _stricmp(alg, "AES256") != 0 && _stricmp(alg, "AES") != 0 && _stricmp(alg, "DPAPI") != 0) {
+        free(buf);
+        ctx->PrintStatus(ctx, 'E', "IVQUAL", "Supported /ALGORITHM values are AES256 and DPAPI");
+        return 1;
+    }
     bool log = quals->HasQualifier(quals, "LOG");
     BYTE *out_buf = NULL;
     DWORD out_len = 0;
@@ -2759,8 +3247,13 @@ static int DecryptCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         DWORD cipher_len = (DWORD)(total_size - 8);
         BYTE *cbuf = (BYTE*)malloc(cipher_len);
         if (!cbuf) { fclose(fin); return 1; }
-        fread(cbuf, 1, cipher_len, fin);
+        size_t nread = fread(cbuf, 1, cipher_len, fin);
         fclose(fin);
+        if (nread != cipher_len) {
+            free(cbuf);
+            ctx->PrintStatus(ctx, 'E', "CORRUPT", "Encrypted file is truncated or unreadable");
+            return 1;
+        }
 
         HMODULE hCrypt = LoadLibraryA("crypt32.dll");
         if (!hCrypt) { free(cbuf); return 1; }
@@ -2975,6 +3468,9 @@ int DisplayRegistryKey(ExecutionContext *ctx, const char *key_path, QualifierLis
     DWORD subkey_count = 0;
     RegQueryInfoKeyA(hKey, NULL, NULL, NULL, &subkey_count, NULL, NULL, &val_count, NULL, NULL, NULL, NULL);
 
+    bool page = quals && quals->HasQualifier(quals, "PAGE");
+    int lines_shown = 0;
+
     if (val_count > 0) {
         printf("Value Name                      Type          Data\n");
         printf("------------------------------  ------------  ----------------------------------------\n");
@@ -3000,6 +3496,16 @@ int DisplayRegistryKey(ExecutionContext *ctx, const char *key_path, QualifierLis
                     snprintf(data_str, sizeof(data_str), "(%lu bytes binary)", (unsigned long)data_len);
                 }
                 printf("%-30.30s  %-12.12s  %s\n", display_name, RegistryTypeName(type), data_str);
+                lines_shown++;
+                if (page && lines_shown > 0 && (lines_shown % 22) == 0) {
+                    printf("Press Enter to continue (Q to quit)...");
+                    fflush(stdout);
+                    char resp[16] = {0};
+                    if (fgets(resp, sizeof(resp), stdin) && (resp[0] == 'Q' || resp[0] == 'q')) {
+                        RegCloseKey(hKey);
+                        return 0;
+                    }
+                }
             }
         }
         printf("\n");
@@ -3135,8 +3641,19 @@ static int RegistryCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, 
             else dw_val = (DWORD)strtoul(data_val, NULL, 10);
             data_ptr = (const BYTE*)&dw_val;
             data_size = sizeof(DWORD);
+        } else if (type_val && _stricmp(type_val, "QWORD") == 0) {
+            static ULONGLONG qw_val = 0;
+            reg_type = REG_QWORD;
+            if (_strnicmp(data_val, "0x", 2) == 0) qw_val = _strtoui64(data_val + 2, NULL, 16);
+            else qw_val = _strtoui64(data_val, NULL, 10);
+            data_ptr = (const BYTE*)&qw_val;
+            data_size = sizeof(ULONGLONG);
         } else if (type_val && _stricmp(type_val, "EXPAND_SZ") == 0) {
             reg_type = REG_EXPAND_SZ;
+        } else if (type_val && type_val[0] && _stricmp(type_val, "SZ") != 0 && _stricmp(type_val, "REG_SZ") != 0) {
+            RegCloseKey(hKey);
+            ctx->PrintStatus(ctx, 'E', "IVQUAL", "Supported /TYPE values are SZ, EXPAND_SZ, DWORD, and QWORD");
+            return 1;
         }
 
         res = RegSetValueExA(hKey, val_name, 0, reg_type, data_ptr, data_size);
@@ -3458,6 +3975,10 @@ static int CancelCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
     }
 
     /* Fallback: cancel Windows Task Scheduler entry directly (no cmd.exe shell) */
+    if (strpbrk(target, "\"\r\n") != NULL) {
+        ctx->PrintStatus(ctx, 'E', "IVARG", "Invalid characters in scheduled task name");
+        return 1;
+    }
     char cmd[WCL_MAX_INPUT];
     snprintf(cmd, sizeof(cmd), "schtasks.exe /delete /tn \"%s\" /f", target);
     int rc = 1;

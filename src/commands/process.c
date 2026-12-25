@@ -203,13 +203,35 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
 
         if (sync) {
             printf("%%SET-I-SYNCING, Synchronizing system clock with %s...\n", server);
-            STARTUPINFOA si = { sizeof(si) };
-            PROCESS_INFORMATION pi;
+            STARTUPINFOA si; PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            ZeroMemory(&pi, sizeof(pi));
+            if (server && server[0] && _stricmp(server, "time.windows.com") != 0) {
+                char cfg_cmd[WCL_MAX_INPUT];
+                CopyString(cfg_cmd, sizeof(cfg_cmd), "w32tm.exe /config /manualpeerlist:");
+                AppendWindowsArgument(cfg_cmd, sizeof(cfg_cmd), server);
+                AppendString(cfg_cmd, sizeof(cfg_cmd), " /syncfromflags:manual /update");
+                if (CreateProcessA(NULL, cfg_cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, 10000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            ZeroMemory(&pi, sizeof(pi));
             char sync_cmd[] = "w32tm.exe /resync";
-            if (CreateProcessA(NULL, sync_cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 10000);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
+            if (!CreateProcessA(NULL, sync_cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                ctx->PrintStatus(ctx, 'E', "SYNCFAIL", "Unable to start w32tm.exe for clock synchronization");
+                return 1;
+            }
+            DWORD wr = WaitForSingleObject(pi.hProcess, 10000);
+            DWORD ec = 1;
+            if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            if (ec != 0) {
+                ctx->PrintStatus(ctx, 'E', "SYNCFAIL", "w32tm.exe /resync did not succeed (run elevated or check W32Time service)");
+                return 1;
             }
         }
         SYSTEMTIME st;
@@ -229,35 +251,59 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
 
         HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
         CONSOLE_SCREEN_BUFFER_INFO csbi;
-        GetConsoleScreenBufferInfo(hOut, &csbi);
+        ZeroMemory(&csbi, sizeof(csbi));
+        if (!GetConsoleScreenBufferInfo(hOut, &csbi)) {
+            if (w_str || p_str) {
+                ctx->PrintStatus(ctx, 'E', "NOTTERM", "Standard output is not an interactive console buffer");
+                return 1;
+            }
+        }
 
-        int cols = csbi.dwSize.X;
-        int rows = csbi.dwSize.Y;
+        int cols = csbi.dwSize.X > 0 ? csbi.dwSize.X : 80;
+        int rows = csbi.dwSize.Y > 0 ? csbi.dwSize.Y : 25;
         if (w_str && w_str[0]) cols = atoi(w_str);
         if (p_str && p_str[0]) rows = atoi(p_str);
         if (cols < 20) cols = 20;
         if (rows < 5) rows = 5;
 
+        int rc = 0;
         if (w_str || p_str) {
             COORD new_size = { (SHORT)cols, (SHORT)rows };
             SMALL_RECT rect = { 0, 0, (SHORT)(cols - 1), (SHORT)(rows - 1) };
-            SetConsoleScreenBufferSize(hOut, new_size);
-            SetConsoleWindowInfo(hOut, TRUE, &rect);
-            printf("%%SET-S-TERMINAL, Terminal configured: %d columns by %d lines\n", cols, rows);
+            BOOL ok_buf = SetConsoleScreenBufferSize(hOut, new_size);
+            BOOL ok_win = SetConsoleWindowInfo(hOut, TRUE, &rect);
+            if (!ok_buf && !ok_win) {
+                ctx->PrintStatus(ctx, 'E', "TERMFAIL", "Unable to resize console buffer or window");
+                rc = 1;
+            } else {
+                printf("%%SET-S-TERMINAL, Terminal configured: %d columns by %d lines\n", cols, rows);
+            }
         }
         if (title && title[0]) {
-            SetConsoleTitleA(title);
-            printf("%%SET-S-TITLE, Terminal window title set to \"%s\"\n", title);
+            if (SetConsoleTitleA(title)) {
+                printf("%%SET-S-TITLE, Terminal window title set to \"%s\"\n", title);
+            } else {
+                ctx->PrintStatus(ctx, 'E', "TITLEFAIL", "Unable to set terminal window title");
+                rc = 1;
+            }
         }
         if (wrap || nowrap) {
             DWORD mode = 0;
-            GetConsoleMode(hOut, &mode);
-            if (nowrap) mode &= ~ENABLE_WRAP_AT_EOL_OUTPUT;
-            else mode |= ENABLE_WRAP_AT_EOL_OUTPUT;
-            SetConsoleMode(hOut, mode);
-            printf("%%SET-S-WRAP, Terminal autowrap %s\n", nowrap ? "disabled" : "enabled");
+            if (!GetConsoleMode(hOut, &mode)) {
+                ctx->PrintStatus(ctx, 'E', "NOTTERM", "Unable to query console output mode");
+                rc = 1;
+            } else {
+                if (nowrap) mode &= ~ENABLE_WRAP_AT_EOL_OUTPUT;
+                else mode |= ENABLE_WRAP_AT_EOL_OUTPUT;
+                if (!SetConsoleMode(hOut, mode)) {
+                    ctx->PrintStatus(ctx, 'E', "TERMFAIL", "Unable to update terminal autowrap mode");
+                    rc = 1;
+                } else {
+                    printf("%%SET-S-WRAP, Terminal autowrap %s\n", nowrap ? "disabled" : "enabled");
+                }
+            }
         }
-        return 0;
+        return rc;
     }
 
     if (argc > 1 && MatchesPrefix(argv[1], "PROCESS")) {
@@ -287,6 +333,7 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
             return 1;
         }
 
+        int proc_rc = 0;
         if (prio_str && prio_str[0]) {
             DWORD pclass = NORMAL_PRIORITY_CLASS;
             if (_stricmp(prio_str, "IDLE") == 0 || _stricmp(prio_str, "LOW") == 0) pclass = IDLE_PRIORITY_CLASS;
@@ -294,28 +341,50 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
             else if (_stricmp(prio_str, "REALTIME") == 0) pclass = REALTIME_PRIORITY_CLASS;
             if (SetPriorityClass(hProc, pclass)) {
                 printf("%%SET-S-PROCPRI, Process %lu priority class updated to %s\n", (unsigned long)pid, prio_str);
+            } else {
+                printf("%%SET-E-PRIFAIL, Unable to set priority class for PID %lu (error %lu)\n",
+                    (unsigned long)pid, (unsigned long)GetLastError());
+                proc_rc = 1;
             }
         }
         if (suspend) {
             typedef LONG (NTAPI *NtSuspendProcessFn)(HANDLE);
             HMODULE hNt = GetModuleHandleA("ntdll.dll");
-            if (hNt) {
-                NtSuspendProcessFn pfn = (NtSuspendProcessFn)GetProcAddress(hNt, "NtSuspendProcess");
-                if (pfn) pfn(hProc);
+            NtSuspendProcessFn pfn = hNt ? (NtSuspendProcessFn)GetProcAddress(hNt, "NtSuspendProcess") : NULL;
+            if (!pfn) {
+                printf("%%SET-E-SUSPFAIL, NtSuspendProcess unavailable\n");
+                proc_rc = 1;
+            } else {
+                LONG st = pfn(hProc);
+                if (st == 0) {
+                    printf("%%SET-S-SUSPEND, Process %lu suspended\n", (unsigned long)pid);
+                } else {
+                    printf("%%SET-E-SUSPFAIL, Failed to suspend process %lu (status 0x%08lX)\n",
+                        (unsigned long)pid, (unsigned long)st);
+                    proc_rc = 1;
+                }
             }
-            printf("%%SET-S-SUSPEND, Process %lu suspended\n", (unsigned long)pid);
         }
         if (resume) {
             typedef LONG (NTAPI *NtResumeProcessFn)(HANDLE);
             HMODULE hNt = GetModuleHandleA("ntdll.dll");
-            if (hNt) {
-                NtResumeProcessFn pfn = (NtResumeProcessFn)GetProcAddress(hNt, "NtResumeProcess");
-                if (pfn) pfn(hProc);
+            NtResumeProcessFn pfn = hNt ? (NtResumeProcessFn)GetProcAddress(hNt, "NtResumeProcess") : NULL;
+            if (!pfn) {
+                printf("%%SET-E-RESFAIL, NtResumeProcess unavailable\n");
+                proc_rc = 1;
+            } else {
+                LONG st = pfn(hProc);
+                if (st == 0) {
+                    printf("%%SET-S-RESUME, Process %lu resumed\n", (unsigned long)pid);
+                } else {
+                    printf("%%SET-E-RESFAIL, Failed to resume process %lu (status 0x%08lX)\n",
+                        (unsigned long)pid, (unsigned long)st);
+                    proc_rc = 1;
+                }
             }
-            printf("%%SET-S-RESUME, Process %lu resumed\n", (unsigned long)pid);
         }
         CloseHandle(hProc);
-        return 0;
+        return proc_rc;
     }
 
     if (argc > 1 && MatchesPrefix(argv[1], "FILE")) {
@@ -334,8 +403,72 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
         bool nocompress = quals->HasQualifier(quals, "NOCOMPRESS");
         bool log = quals->HasQualifier(quals, "LOG");
 
+        int file_rc = 0;
         if (prot && prot[0]) {
-            printf("%%SET-S-PROTECTION, Applied file protection (%s) to %s\n", prot, file_path);
+            /* Translate DCL protection mask (e.g. S:RWED,O:RWED,G:RE,W:) to icacls.exe */
+            char sys_p[16] = "F", own_p[16] = "F", grp_p[16] = "RX", wrd_p[16] = "";
+            const char *p = prot;
+            if (*p == '(') p++;
+            while (*p && *p != ')') {
+                while (*p == ' ' || *p == ',') p++;
+                if (!*p || *p == ')') break;
+                char cls = (char)toupper((unsigned char)*p++);
+                if (*p == ':') p++;
+                bool r = false, w = false, e = false, d = false;
+                while (*p && *p != ',' && *p != ')') {
+                    char c = (char)toupper((unsigned char)*p++);
+                    if (c == 'R') r = true;
+                    else if (c == 'W') w = true;
+                    else if (c == 'E') e = true;
+                    else if (c == 'D') d = true;
+                }
+                char perm[16] = "";
+                if (r && w && e && d) CopyString(perm, sizeof(perm), "F");
+                else {
+                    if (r && w && e) CopyString(perm, sizeof(perm), "M");
+                    else if (r && e) CopyString(perm, sizeof(perm), "RX");
+                    else if (r && w) CopyString(perm, sizeof(perm), "RW");
+                    else if (r) CopyString(perm, sizeof(perm), "R");
+                    else if (w) CopyString(perm, sizeof(perm), "W");
+                }
+                if (cls == 'S') CopyString(sys_p, sizeof(sys_p), perm);
+                else if (cls == 'O') CopyString(own_p, sizeof(own_p), perm);
+                else if (cls == 'G') CopyString(grp_p, sizeof(grp_p), perm);
+                else if (cls == 'W') CopyString(wrd_p, sizeof(wrd_p), perm);
+            }
+            char cmd[WCL_MAX_INPUT];
+            CopyString(cmd, sizeof(cmd), "icacls.exe ");
+            AppendWindowsArgument(cmd, sizeof(cmd), file_path);
+            if (sys_p[0]) {
+                AppendString(cmd, sizeof(cmd), " /grant:r *S-1-5-18:");
+                AppendString(cmd, sizeof(cmd), sys_p);
+            }
+            if (own_p[0]) {
+                char user_buf[128] = "";
+                DWORD ulen = sizeof(user_buf);
+                if (GetUserNameA(user_buf, &ulen) && user_buf[0]) {
+                    char arg[192];
+                    snprintf(arg, sizeof(arg), "%s:%s", user_buf, own_p);
+                    AppendString(cmd, sizeof(cmd), " /grant:r ");
+                    AppendWindowsArgument(cmd, sizeof(cmd), arg);
+                }
+            }
+            if (grp_p[0]) {
+                AppendString(cmd, sizeof(cmd), " /grant:r *S-1-5-32-545:");
+                AppendString(cmd, sizeof(cmd), grp_p);
+            }
+            if (wrd_p[0]) {
+                AppendString(cmd, sizeof(cmd), " /grant:r *S-1-1-0:");
+                AppendString(cmd, sizeof(cmd), wrd_p);
+            } else {
+                AppendString(cmd, sizeof(cmd), " /remove *S-1-1-0");
+            }
+            if (LaunchExternalApplication(ctx, cmd) != 0) {
+                ctx->PrintStatus(ctx, 'E', "PROTFAIL", "Failed to apply file protection via icacls.exe");
+                file_rc = 1;
+            } else if (log) {
+                printf("%%SET-S-PROTECTION, Applied file protection (%s) to %s\n", prot, file_path);
+            }
         }
         if (compress || nocompress) {
             HANDLE hF = CreateFileA(file_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -346,13 +479,15 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
                     if (log) printf("%%SET-S-COMPRESS, File compression %s for %s\n", compress ? "enabled" : "disabled", file_path);
                 } else {
                     printf("%%SET-E-COMPFAIL, Unable to change compression for %s (error %lu)\n", file_path, (unsigned long)GetLastError());
+                    file_rc = 1;
                 }
                 CloseHandle(hF);
             } else {
                 printf("%%SET-E-OPENFAIL, Unable to open %s\n", file_path);
+                file_rc = 1;
             }
         }
-        return 0;
+        return file_rc;
     }
 
     if (argc > 1 && MatchesPrefix(argv[1], "PASSWORD")) {
@@ -444,6 +579,38 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
 
         char net_cmd[WCL_MAX_INPUT * 2];
         if (domain_qual && domain_qual[0]) {
+            for (const char *p = domain_qual; *p; ++p) {
+                if (*p == '"' || *p == '\r' || *p == '\n' || *p == '&' || *p == '|' || *p == '<' || *p == '>' || *p == '^') {
+                    ctx->PrintStatus(ctx, 'E', "IVQUAL", "Invalid character in /DOMAIN value");
+                    return 1;
+                }
+            }
+            /* Use native NetUserChangePassword when a specific domain name is given */
+            HMODULE hNet = LoadLibraryA("netapi32.dll");
+            if (hNet) {
+                typedef DWORD (WINAPI *NetUserChangePasswordFn)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
+                NetUserChangePasswordFn pChg = (NetUserChangePasswordFn)GetProcAddress(hNet, "NetUserChangePassword");
+                const char *old_qual = GetQualifierValueByPrefix(quals, "OLD");
+                if (pChg && old_qual && old_qual[0]) {
+                    WCHAR wdom[128] = {0}, wusr[128] = {0}, wold[128] = {0}, wnew[128] = {0};
+                    MultiByteToWideChar(CP_ACP, 0, domain_qual, -1, wdom, 128);
+                    MultiByteToWideChar(CP_ACP, 0, target_user, -1, wusr, 128);
+                    MultiByteToWideChar(CP_ACP, 0, old_qual, -1, wold, 128);
+                    MultiByteToWideChar(CP_ACP, 0, new_password, -1, wnew, 128);
+                    DWORD nrc = pChg(wdom, wusr, wold, wnew);
+                    FreeLibrary(hNet);
+                    if (nrc != 0) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "NetUserChangePassword failed for %s\\%s (error %lu)",
+                            domain_qual, target_user, (unsigned long)nrc);
+                        ctx->PrintStatus(ctx, 'E', "PASSFAIL", msg);
+                        return 1;
+                    }
+                    printf("%%SET-S-PASSWORD, Password updated for %s\\%s\n", domain_qual, target_user);
+                    return 0;
+                }
+                FreeLibrary(hNet);
+            }
             snprintf(net_cmd, sizeof(net_cmd), "net.exe user \"%s\" \"%s\" /domain", target_user, new_password);
         } else {
             snprintf(net_cmd, sizeof(net_cmd), "net.exe user \"%s\" \"%s\"", target_user, new_password);
@@ -948,6 +1115,7 @@ int SpawnCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **arg
 
     if (quals->HasQualifier(quals, "NOWAIT")) {
         int entry = ctx->background_job_count + 1;
+        bool tracked = false;
         if (ctx->background_job_count < 32) {
             WclBackgroundJob *job = &ctx->background_jobs[ctx->background_job_count++];
             job->entry_id = entry;
@@ -956,21 +1124,31 @@ int SpawnCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **arg
             job->active = true;
             snprintf(job->command, sizeof(job->command), "%s", commandLine);
             GetLocalTime(&job->started);
+            tracked = true;
         } else {
             CloseHandle(pi.hProcess);
         }
         CloseHandle(pi.hThread);
-        printf("%%SPAWN-S-SPAWNED, Subprocess created with PID %lu (Job Entry %d)\n",
-            (unsigned long)pi.dwProcessId, entry);
+        if (tracked) {
+            printf("%%SPAWN-S-SPAWNED, Subprocess created with PID %lu (Job Entry %d)\n",
+                (unsigned long)pi.dwProcessId, entry);
+        } else {
+            printf("%%SPAWN-W-JOBFULL, Subprocess created with PID %lu (job table full; not tracked)\n",
+                (unsigned long)pi.dwProcessId);
+        }
         ctx->last_status = 1;
         return 0;
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    DWORD wait_res = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    bool got_exit = (wait_res == WAIT_OBJECT_0) && GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (!got_exit) {
+        ctx->PrintStatus(ctx, 'E', "SPAWNFAIL", "Unable to retrieve subprocess exit code");
+        return 1;
+    }
 
     if (exitCode != 0) {
         ctx->PrintStatus(ctx, 'W', "SUBFAIL", "Subprocess completed with non-zero exit code");

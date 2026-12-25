@@ -556,12 +556,15 @@ int SysInfo_ShowEventLog(ExecutionContext *ctx, int argc, char **argv, Qualifier
                          buffer, sizeof(buffer), &read, &needed)) {
         BYTE *ptr = buffer;
         while (ptr < buffer + read && printed < max_events) {
+            if ((size_t)(buffer + read - ptr) < sizeof(EVENTLOGRECORD)) break;
             EVENTLOGRECORD *rec = (EVENTLOGRECORD*)ptr;
+            if (rec->Length < sizeof(EVENTLOGRECORD) || (size_t)(buffer + read - ptr) < rec->Length) break;
             time_t t = (time_t)rec->TimeGenerated;
             struct tm gmt;
-            gmtime_s(&gmt, &t);
-            char ts[32];
-            strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &gmt);
+            char ts[32] = "unknown";
+            if (gmtime_s(&gmt, &t) == 0) {
+                strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &gmt);
+            }
             const char *lvl = (rec->EventType == EVENTLOG_ERROR_TYPE) ? "Error" :
                               (rec->EventType == EVENTLOG_WARNING_TYPE) ? "Warning" :
                               (rec->EventType == EVENTLOG_AUDIT_FAILURE) ? "AuditFail" :
@@ -824,8 +827,27 @@ int SysInfo_SetHosts(ExecutionContext *ctx, int argc, char **argv, QualifierList
     }
     char line[512];
     int removed = 0;
+    size_t target_len = strlen(argv[3]);
     while (fgets(line, sizeof(line), in)) {
-        if (SI_ContainsCI(line, argv[3]) && line[0] != '#') { removed++; continue; }
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        bool match = false;
+        if (*p != '#' && *p != '\r' && *p != '\n' && *p != '\0' && target_len > 0) {
+            /* Skip IP address token, then match whole hostname tokens */
+            while (*p && !isspace((unsigned char)*p) && *p != '#') p++;
+            while (*p && *p != '#') {
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (*p == '#' || !*p) break;
+                const char *tok = p;
+                while (*p && !isspace((unsigned char)*p) && *p != '#') p++;
+                size_t tlen = (size_t)(p - tok);
+                if (tlen == target_len && _strnicmp(tok, argv[3], tlen) == 0) {
+                    match = true;
+                    break;
+                }
+            }
+        }
+        if (match) { removed++; continue; }
         fputs(line, out);
     }
     fclose(in); fclose(out);
@@ -891,7 +913,14 @@ int SysInfo_SetDns(ExecutionContext *ctx, int argc, char **argv, QualifierList *
         SI_PrintErr(ctx, "REGFAIL", "RegSetValueExA failed (error %ld)", wrc);
         return 1;
     }
-    printf("%%SET-S-DNS, DNS for '%s' updated to %s\n", target, dns_val[0] ? dns_val : "DHCP");
+    HMODULE hDns = LoadLibraryA("dnsapi.dll");
+    if (hDns) {
+        typedef BOOL (WINAPI *DnsFlushResolverCacheFn)(VOID);
+        DnsFlushResolverCacheFn pFlush = (DnsFlushResolverCacheFn)GetProcAddress(hDns, "DnsFlushResolverCache");
+        if (pFlush) pFlush();
+        FreeLibrary(hDns);
+    }
+    printf("%%SET-S-DNS, DNS for '%s' updated to %s (resolver cache flushed)\n", target, dns_val[0] ? dns_val : "DHCP");
     return 0;
 }
 
@@ -1048,7 +1077,13 @@ int SysInfo_ShowHardware(ExecutionContext *ctx, int argc, char **argv, Qualifier
         RegCloseKey(hk);
     }
     SYSTEM_INFO si; GetSystemInfo(&si);
-    MEMORYSTATUSEX ms; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
+    MEMORYSTATUSEX ms;
+    ZeroMemory(&ms, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        ms.ullTotalPhys = 0;
+        ms.ullAvailPhys = 0;
+    }
     printf("\nHardware & Platform Summary:\n");
     printf("  OS:            %s (Build %s)\n", os_name[0] ? os_name : "Windows", os_build[0] ? os_build : "-");
     printf("  Architecture:  %s (%lu logical cores)\n",
@@ -1074,8 +1109,11 @@ int SysInfo_ShowCertificates(ExecutionContext *ctx, int argc, char **argv, Quali
     int top_n = SI_GetTopLimit(quals, 25);
     HCERTSTORE hStore = NULL;
     if (quals && quals->HasQualifier(quals, "MACHINE")) {
-        wchar_t wstore[64];
-        MultiByteToWideChar(CP_ACP, 0, store_name, -1, wstore, 64);
+        wchar_t wstore[64] = {0};
+        if (MultiByteToWideChar(CP_ACP, 0, store_name, -1, wstore, 64) == 0) {
+            SI_PrintErr(ctx, "CERTFAIL", "Certificate store name exceeds maximum supported length");
+            return 1;
+        }
         hStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
             CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, wstore);
     } else {
@@ -1117,7 +1155,12 @@ int SysInfo_ShowCertificates(ExecutionContext *ctx, int argc, char **argv, Quali
 int SysInfo_ShowTimezone(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)ctx; (void)argc; (void)argv; (void)quals;
     DYNAMIC_TIME_ZONE_INFORMATION dtzi;
+    ZeroMemory(&dtzi, sizeof(dtzi));
     DWORD state = GetDynamicTimeZoneInformation(&dtzi);
+    if (state == TIME_ZONE_ID_INVALID) {
+        SI_PrintErr(ctx, "TZFAIL", "GetDynamicTimeZoneInformation failed (error %lu)", GetLastError());
+        return 1;
+    }
     char key[128] = "", std[128] = "", dlt[128] = "";
     WideCharToMultiByte(CP_ACP, 0, dtzi.TimeZoneKeyName, -1, key, sizeof(key), NULL, NULL);
     WideCharToMultiByte(CP_ACP, 0, dtzi.StandardName, -1, std, sizeof(std), NULL, NULL);

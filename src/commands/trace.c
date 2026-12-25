@@ -237,9 +237,13 @@ static int TraceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
     if (quals->HasQualifier(quals, "DEBUG")) {
         char cmd[WCL_MAX_INPUT];
         cmd[0] = '\0';
-        for (int i = 1; i < argc; ++i) {
-            if (cmd[0]) AppendString(cmd, sizeof(cmd), " ");
-            AppendString(cmd, sizeof(cmd), argv[i]);
+        if (argc == 2) {
+            CopyString(cmd, sizeof(cmd), argv[1]);
+        } else {
+            for (int i = 1; i < argc; ++i) {
+                if (cmd[0] && !AppendString(cmd, sizeof(cmd), " ")) break;
+                if (!AppendWindowsArgument(cmd, sizeof(cmd), argv[i])) break;
+            }
         }
         return TraceDebugCommand(ctx, cmd);
     }

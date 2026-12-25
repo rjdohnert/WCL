@@ -511,7 +511,7 @@ static int KubeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         if (argc >= 3) {
             mutating = true;
             AppendString(cmd, sizeof(cmd), " config set-context --current --namespace=");
-            AppendString(cmd, sizeof(cmd), argv[2]);
+            Cloud_AppendQuoted(cmd, sizeof(cmd), argv[2]);
         } else {
             AppendString(cmd, sizeof(cmd), " get namespaces");
         }
@@ -635,10 +635,6 @@ static int AzureCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         } else if (argc > 2 && MatchesPrefix(argv[2], "SET")) {
             mutating = true;
             AppendString(cmd, sizeof(cmd), " set");
-            if (quals->HasQualifier(quals, "SUBSCRIPTION")) {
-                AppendString(cmd, sizeof(cmd), " --subscription");
-                Cloud_AppendQuoted(cmd, sizeof(cmd), quals->GetQualifierValue(quals, "SUBSCRIPTION"));
-            }
             for (int i = 3; i < argc; ++i) Cloud_AppendQuoted(cmd, sizeof(cmd), argv[i]);
         } else if (argc > 2) {
             for (int i = 2; i < argc; ++i) Cloud_AppendQuoted(cmd, sizeof(cmd), argv[i]);
@@ -712,6 +708,10 @@ static int AzureCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         for (int i = 1; i < argc; ++i) Cloud_AppendQuoted(cmd, sizeof(cmd), argv[i]);
     }
 
+    if (quals->HasQualifier(quals, "SUBSCRIPTION")) {
+        AppendString(cmd, sizeof(cmd), " --subscription");
+        Cloud_AppendQuoted(cmd, sizeof(cmd), quals->GetQualifierValue(quals, "SUBSCRIPTION"));
+    }
     if (quals->HasQualifier(quals, "GROUP")) {
         AppendString(cmd, sizeof(cmd), " --resource-group");
         Cloud_AppendQuoted(cmd, sizeof(cmd), quals->GetQualifierValue(quals, "GROUP"));

@@ -1,4 +1,4 @@
-﻿/* ============================================================================
+/* ============================================================================
  * WCL: Windows Command Language Shell
  * Copyright (C) 2026, PC/OpenSystems LLC, All Rights Reserved.
  *
@@ -181,6 +181,7 @@ typedef struct MonitorStats {
     MetricTracker page_read_rate;
     MetricTracker direct_io_rate;
     MetricTracker buffered_io_rate;
+    MetricTracker used_phys_mb;
     MetricTracker free_phys_mb;
     MetricTracker avail_pagefile_mb;
     MetricTracker proc_count;
@@ -325,6 +326,9 @@ static void Monitor_Capture(MonitorSnapshot *s) {
                 }
 
                 HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, p->pid);
+                if (!hProc) {
+                    hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->pid);
+                }
                 if (hProc) {
                     FILETIME create, exit_t, kernel, user;
                     if (GetProcessTimes(hProc, &create, &exit_t, &kernel, &user)) {
@@ -502,6 +506,8 @@ static void Monitor_UpdateStats(MonitorStats *stats, const MonitorSnapshot *snap
     MetricTracker_Update(&stats->page_read_rate, snap->page_read_rate);
     MetricTracker_Update(&stats->direct_io_rate, snap->direct_io_rate);
     MetricTracker_Update(&stats->buffered_io_rate, snap->buffered_io_rate);
+    unsigned long long used_phys = snap->total_phys_mb > snap->avail_phys_mb ? snap->total_phys_mb - snap->avail_phys_mb : 0;
+    MetricTracker_Update(&stats->used_phys_mb, (double)used_phys);
     MetricTracker_Update(&stats->free_phys_mb, (double)snap->avail_phys_mb);
     MetricTracker_Update(&stats->avail_pagefile_mb, (double)(snap->commit_limit_mb > snap->commit_total_mb ? snap->commit_limit_mb - snap->commit_total_mb : 0));
     MetricTracker_Update(&stats->proc_count, (double)snap->process_count);
@@ -614,6 +620,8 @@ static void Monitor_RenderSystem(FILE *f, const MonitorSnapshot *s, const Monito
             stats->direct_io_rate.cur, MetricTracker_Avg(&stats->direct_io_rate, stats->sample_count), stats->direct_io_rate.min, stats->direct_io_rate.max);
         fprintf(f, "Buffered I/O Rate (io/sec)         %6.2f    %6.2f    %6.2f    %6.2f\n",
             stats->buffered_io_rate.cur, MetricTracker_Avg(&stats->buffered_io_rate, stats->sample_count), stats->buffered_io_rate.min, stats->buffered_io_rate.max);
+        fprintf(f, "Used Physical Memory (MB)         %6.0f    %6.0f    %6.0f    %6.0f\n",
+            stats->used_phys_mb.cur, MetricTracker_Avg(&stats->used_phys_mb, stats->sample_count), stats->used_phys_mb.min, stats->used_phys_mb.max);
         fprintf(f, "Free Physical Memory (MB)         %6.0f    %6.0f    %6.0f    %6.0f\n",
             stats->free_phys_mb.cur, MetricTracker_Avg(&stats->free_phys_mb, stats->sample_count), stats->free_phys_mb.min, stats->free_phys_mb.max);
         fprintf(f, "Available Paging File (MB)        %6.0f    %6.0f    %6.0f    %6.0f\n",
@@ -655,6 +663,12 @@ static void Monitor_RenderSystem(FILE *f, const MonitorSnapshot *s, const Monito
     double bio_pct = (bio_val / 300.0) * 100.0;
     Monitor_DrawBar(bar, sizeof(bar), bio_pct, MONITOR_BAR_WIDTH, '*');
     fprintf(f, "Buffered I/O Rate   [%s]   %6.2f/sec\n", bar, bio_val);
+
+    /* Used Memory */
+    unsigned long long used_mb = s->total_phys_mb > s->avail_phys_mb ? s->total_phys_mb - s->avail_phys_mb : 0;
+    double used_pct = s->total_phys_mb > 0 ? (double)used_mb * 100.0 / (double)s->total_phys_mb : 0.0;
+    Monitor_DrawBar(bar, sizeof(bar), used_pct, MONITOR_BAR_WIDTH, '*');
+    fprintf(f, "Used Memory         [%s]   %6llu MB ( %2.0f%%)\n", bar, used_mb, used_pct);
 
     /* Free Memory */
     double free_pct = s->total_phys_mb > 0 ? (double)s->avail_phys_mb * 100.0 / (double)s->total_phys_mb : 0.0;
@@ -867,6 +881,9 @@ static void Monitor_RenderPage(FILE *f, const MonitorSnapshot *s, const MonitorS
         stats->page_read_rate.cur, MetricTracker_Avg(&stats->page_read_rate, stats->sample_count),
         stats->page_read_rate.min, stats->page_read_rate.max);
     fprintf(f, "Page Write Rate          0.00/s       0.00/s       0.00/s       0.00/s\n");
+    fprintf(f, "Used Physical (MB)     %6.0f       %6.0f       %6.0f       %6.0f\n",
+        stats->used_phys_mb.cur, MetricTracker_Avg(&stats->used_phys_mb, stats->sample_count),
+        stats->used_phys_mb.min, stats->used_phys_mb.max);
     fprintf(f, "Free List (MB)         %6.0f       %6.0f       %6.0f       %6.0f\n",
         stats->free_phys_mb.cur, MetricTracker_Avg(&stats->free_phys_mb, stats->sample_count),
         stats->free_phys_mb.min, stats->free_phys_mb.max);
@@ -1006,6 +1023,8 @@ static void Monitor_RenderSummary(FILE *f, const MonitorStats *stats, const char
         MetricTracker_Avg(&stats->direct_io_rate, stats->sample_count), stats->direct_io_rate.min, stats->direct_io_rate.max);
     fprintf(f, "Buffered I/O Rate (io/sec)      %6.2f       %6.2f       %6.2f\n",
         MetricTracker_Avg(&stats->buffered_io_rate, stats->sample_count), stats->buffered_io_rate.min, stats->buffered_io_rate.max);
+    fprintf(f, "Used Memory (MB)                %6.0f       %6.0f       %6.0f\n",
+        MetricTracker_Avg(&stats->used_phys_mb, stats->sample_count), stats->used_phys_mb.min, stats->used_phys_mb.max);
     fprintf(f, "Free Memory (MB)                %6.0f       %6.0f       %6.0f\n",
         MetricTracker_Avg(&stats->free_phys_mb, stats->sample_count), stats->free_phys_mb.min, stats->free_phys_mb.max);
     fprintf(f, "Process Count                   %6.0f       %6.0f       %6.0f\n",
@@ -1099,8 +1118,11 @@ static int Monitor_PlaybackFile(ExecutionContext *ctx, const char *filepath, int
             procs = strtoul(line + 6, NULL, 10);
         } else if (strncmp(line, "[END_RECORD]", 12) == 0) {
             frame++;
+            char header_label[64];
+            snprintf(header_label, sizeof(header_label), "PLAYBACK: %s",
+                class_name[0] ? class_name : "SYSTEM");
             printf("\nWCL Monitor Utility          %-26.26s  on node %-12.12s %s\n",
-                "PLAYBACK: SYSTEM", node, timestamp);
+                header_label, node, timestamp);
             printf("                                                    Frame: %-4d       Statistic: PLAYBACK\n\n", frame);
 
             char bar[64];
@@ -1114,6 +1136,10 @@ static int Monitor_PlaybackFile(ExecutionContext *ctx, const char *filepath, int
             printf("Direct I/O Rate     [%s]   %6.2f/sec\n", bar, dio);
             Monitor_DrawBar(bar, sizeof(bar), (bio / 300.0) * 100.0, MONITOR_BAR_WIDTH, '*');
             printf("Buffered I/O Rate   [%s]   %6.2f/sec\n", bar, bio);
+            unsigned long long used_mem = total_mem > free_mem ? total_mem - free_mem : 0;
+            double used_pct = total_mem > 0 ? (double)used_mem * 100.0 / (double)total_mem : 0.0;
+            Monitor_DrawBar(bar, sizeof(bar), used_pct, MONITOR_BAR_WIDTH, '*');
+            printf("Used Memory         [%s]   %6llu MB ( %2.0f%%)\n", bar, used_mem, used_pct);
             double free_pct = total_mem > 0 ? (double)free_mem * 100.0 / (double)total_mem : 0.0;
             Monitor_DrawBar(bar, sizeof(bar), free_pct, MONITOR_BAR_WIDTH, '*');
             printf("Free Memory         [%s]   %6llu MB ( %2.0f%%)\n", bar, free_mem, free_pct);
@@ -1191,6 +1217,12 @@ static int MonitorCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         }
     }
 
+    /* /BEGINNING and /ENDING frame limits */
+    int begin_frame = 0, end_frame = 0;
+    if (quals->HasQualifier(quals, "BEGINNING")) { const char *bs = quals->GetQualifierValue(quals, "BEGINNING"); if (bs && bs[0]) begin_frame = atoi(bs); }
+    if (quals->HasQualifier(quals, "ENDING")) { const char *es = quals->GetQualifierValue(quals, "ENDING"); if (es && es[0]) { end_frame = atoi(es); if (end_frame > 0 && (count < 0 || end_frame < count)) count = end_frame; } }
+    (void)begin_frame;
+
     /* 5. /PLAYBACK */
     if (quals->HasQualifier(quals, "PLAYBACK")) {
         const char *pb_path = quals->GetQualifierValue(quals, "PLAYBACK");
@@ -1223,6 +1255,7 @@ static int MonitorCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     else if (quals->HasQualifier(quals, "MODES")) curr_class = MON_CLASS_MODES;
     else if (quals->HasQualifier(quals, "STATES")) curr_class = MON_CLASS_STATES;
     else if (quals->HasQualifier(quals, "IO")) curr_class = MON_CLASS_IO;
+    else if (quals->HasQualifier(quals, "ALL")) curr_class = MON_CLASS_ALL;
     else if (quals->HasQualifier(quals, "SYSTEM")) curr_class = MON_CLASS_SYSTEM;
 
     /* 7. Determine Statistic Mode */
@@ -1268,7 +1301,7 @@ static int MonitorCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         }
     }
 
-    bool nodisplay = quals->HasQualifier(quals, "NODISPLAY");
+    bool nodisplay = quals->HasQualifier(quals, "NODISPLAY") && !quals->HasQualifier(quals, "DISPLAY");
     bool summary = quals->HasQualifier(quals, "SUMMARY");
     const char *comment = quals->HasQualifier(quals, "COMMENT") ? quals->GetQualifierValue(quals, "COMMENT") : "";
 
@@ -1417,6 +1450,7 @@ static int MonitorCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
             else if (curr_class == MON_CLASS_IO) cname = "IO";
             else if (curr_class == MON_CLASS_ALL) cname = "ALL";
             Monitor_RecordSnapshot(fRecord, &curr_snap, cname);
+            if (quals->HasQualifier(quals, "FLUSH")) fflush(fRecord);
         }
 
         /* Check exit condition */

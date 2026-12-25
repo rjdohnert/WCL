@@ -15,12 +15,16 @@ bool QualifierList_HasQualifier(QualifierList *self, const char *name) {
 }
 
 const char* QualifierList_GetQualifierValue(QualifierList *self, const char *name) {
+    const char *prefix_match = NULL;
     for (int i = 0; i < self->count; ++i) {
         if (_stricmp(self->items[i].name, name) == 0) {
             return self->items[i].has_value ? self->items[i].value : "";
         }
+        if (MatchesPrefix(self->items[i].name, name)) {
+            prefix_match = self->items[i].has_value ? self->items[i].value : "";
+        }
     }
-    return NULL;
+    return prefix_match;
 }
 
 void QualifierList_Init(QualifierList *self) {

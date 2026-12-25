@@ -134,6 +134,7 @@ bool RunTaskSchedulerCommand(const char *arguments, char *output, size_t output_
 
 bool IsWclTaskName(const char *name) {
     if (name[0] == '\\') name++;
+    if (_strnicmp(name, "WCL_", 4) == 0 && name[4] != '\0') return true;
     if (strlen(name) != 21 || _strnicmp(name, "WCL-", 4) != 0 || name[12] != '-') return false;
     for (size_t i = 4; i < 21; ++i) {
         if (i == 12) continue;
@@ -148,6 +149,7 @@ bool ParseTaskCsvFirstField(const char *line, char *field, size_t capacity,
     size_t written = 0;
     const char *cursor = line;
     bool quoted = *cursor == '"';
+    bool closed = false;
     if (quoted) cursor++;
     while (*cursor) {
         if (quoted && *cursor == '"' && cursor[1] == '"') {
@@ -157,6 +159,7 @@ bool ParseTaskCsvFirstField(const char *line, char *field, size_t capacity,
             continue;
         }
         if (quoted && *cursor == '"') {
+            closed = true;
             cursor++;
             break;
         }
@@ -165,7 +168,7 @@ bool ParseTaskCsvFirstField(const char *line, char *field, size_t capacity,
         field[written++] = *cursor++;
     }
     field[written] = '\0';
-    if (quoted && cursor[-1] != '"') return false;
+    if (quoted && !closed) return false;
     if (*cursor == ',') cursor++;
     *remaining = cursor;
     return true;

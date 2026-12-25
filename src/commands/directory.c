@@ -133,9 +133,10 @@ int DirCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
 
     char total_size_str[32];
     FormatFileSizeMetric(total_bytes, total_size_str, sizeof(total_size_str));
-    printf("\nTotal of %d file%s, %s.\n\n",
+    printf("\nTotal of %d file%s, %s (%llu block%s).\n\n",
         total_files, total_files == 1 ? "" : "s",
-        total_size_str);
+        total_size_str,
+        (unsigned long long)total_blocks, total_blocks == 1 ? "" : "s");
     return 0;
 }
 

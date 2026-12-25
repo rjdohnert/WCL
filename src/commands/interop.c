@@ -36,7 +36,11 @@ static int PsCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char *
     }
 
     char cmd[WCL_MAX_INPUT];
-    snprintf(cmd, sizeof(cmd), "powershell.exe -NoProfile -NonInteractive -Command \"%s\"", ps_script);
+    CopyString(cmd, sizeof(cmd), "powershell.exe -NoProfile -NonInteractive -Command ");
+    if (!AppendWindowsArgument(cmd, sizeof(cmd), ps_script)) {
+        ctx->PrintStatus(ctx, 'E', "TOOBIG", "PS command line exceeds supported length");
+        return 1;
+    }
     if (quals->HasQualifier(quals, "DRYRUN")) {
         ReportDryRun(ctx, "execute", cmd);
         return 0;

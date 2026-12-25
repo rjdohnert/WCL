@@ -12,12 +12,7 @@
 static bool Http_AppendQuoted(char *buf, size_t cap, const char *arg) {
     if (!buf || !arg) return false;
     if (buf[0] && !AppendString(buf, cap, " ")) return false;
-    if (strchr(arg, ' ') && arg[0] != '"') {
-        return AppendString(buf, cap, "\"") &&
-               AppendString(buf, cap, arg) &&
-               AppendString(buf, cap, "\"");
-    }
-    return AppendString(buf, cap, arg);
+    return AppendWindowsArgument(buf, cap, arg);
 }
 
 static int Http_RunOrDryRun(ExecutionContext *ctx, const char *verb,

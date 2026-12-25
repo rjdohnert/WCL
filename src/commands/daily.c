@@ -18,13 +18,7 @@
 static void Daily_AppendQuoted(char *buf, size_t cap, const char *arg) {
     if (!buf || !arg || !arg[0]) return;
     if (buf[0]) AppendString(buf, cap, " ");
-    if (strchr(arg, ' ') && arg[0] != '"') {
-        AppendString(buf, cap, "\"");
-        AppendString(buf, cap, arg);
-        AppendString(buf, cap, "\"");
-    } else {
-        AppendString(buf, cap, arg);
-    }
+    AppendWindowsArgument(buf, cap, arg);
 }
 
 /* ----------------------------------------------------------------------------
@@ -800,12 +794,21 @@ static int PortCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         if (want_kill && filter_port && pid > 4) {
             char pid_s[32]; snprintf(pid_s, sizeof(pid_s), "PID %lu", (unsigned long)pid);
             if (dryrun) { ReportDryRun(ctx, "terminate port owner", pid_s); continue; }
-            if (confirm && ConfirmMutation(ctx, "Terminate process owning port", pid_s) <= 0) continue;
+            if (confirm) {
+                int confirmed = ConfirmMutation(ctx, "Terminate process owning port", pid_s);
+                if (confirmed < 0) { free(table); return 1; }
+                if (confirmed == 0) continue;
+            }
             HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             if (hp) {
-                TerminateProcess(hp, 1);
+                BOOL ok = TerminateProcess(hp, 1);
                 CloseHandle(hp);
-                printf("%%PORT-S-KILLED, Terminated PID %lu owning port %d\n", (unsigned long)pid, filter_port);
+                if (ok) {
+                    printf("%%PORT-S-KILLED, Terminated PID %lu owning port %d\n", (unsigned long)pid, filter_port);
+                } else {
+                    printf("%%PORT-E-KILLFAIL, Failed to terminate PID %lu owning port %d (error %lu)\n",
+                        (unsigned long)pid, filter_port, (unsigned long)GetLastError());
+                }
             }
         }
     }
@@ -835,12 +838,21 @@ static int PortCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
                 if (want_kill && filter_port && pid > 4) {
                     char pid_s[32]; snprintf(pid_s, sizeof(pid_s), "PID %lu", (unsigned long)pid);
                     if (dryrun) { ReportDryRun(ctx, "terminate port owner", pid_s); continue; }
-                    if (confirm && ConfirmMutation(ctx, "Terminate process owning port", pid_s) <= 0) continue;
+                    if (confirm) {
+                        int confirmed = ConfirmMutation(ctx, "Terminate process owning port", pid_s);
+                        if (confirmed < 0) { free(table6); return 1; }
+                        if (confirmed == 0) continue;
+                    }
                     HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
                     if (hp) {
-                        TerminateProcess(hp, 1);
+                        BOOL ok = TerminateProcess(hp, 1);
                         CloseHandle(hp);
-                        printf("%%PORT-S-KILLED, Terminated PID %lu owning port %d\n", (unsigned long)pid, filter_port);
+                        if (ok) {
+                            printf("%%PORT-S-KILLED, Terminated PID %lu owning port %d\n", (unsigned long)pid, filter_port);
+                        } else {
+                            printf("%%PORT-E-KILLFAIL, Failed to terminate PID %lu owning port %d (error %lu)\n",
+                                (unsigned long)pid, filter_port, (unsigned long)GetLastError());
+                        }
                     }
                 }
             }
@@ -925,9 +937,13 @@ static int HashCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
     }
     fclose(f);
     BYTE digest[64]; DWORD dlen = sizeof(digest);
-    CryptGetHashParam(hash, HP_HASHVAL, digest, &dlen, 0);
+    BOOL hash_ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &dlen, 0);
     CryptDestroyHash(hash);
     CryptReleaseContext(prov, 0);
+    if (!hash_ok) {
+        ctx->PrintStatus(ctx, 'E', "HASHFAIL", "Failed to finalize cryptographic hash");
+        return 1;
+    }
 
     char hex[130];
     for (DWORD i = 0; i < dlen; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
@@ -1117,6 +1133,15 @@ static int EnvCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char 
         char val[4096];
         DWORD len = GetEnvironmentVariableA(argv[2], val, sizeof(val));
         if (len == 0) { ctx->PrintStatus(ctx, 'E', "NOTFOUND", "Environment variable not defined"); return 1; }
+        if (len >= sizeof(val)) {
+            char *big = (char*)malloc(len + 1);
+            if (!big) { ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory reading environment variable"); return 1; }
+            DWORD len2 = GetEnvironmentVariableA(argv[2], big, len + 1);
+            if (len2 == 0 || len2 > len) { free(big); ctx->PrintStatus(ctx, 'E', "ENVFAIL", "Unable to read environment variable"); return 1; }
+            printf("%s\n", big);
+            free(big);
+            return 0;
+        }
         printf("%s\n", val);
         return 0;
     }
@@ -1247,7 +1272,10 @@ static int ServiceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         return 1;
     }
     if (dryrun) { ReportDryRun(ctx, act, name); return 0; }
-    if (confirm && ConfirmMutation(ctx, "SERVICE action on", name) <= 0) return 0;
+    if (confirm) {
+        int confirmed = ConfirmMutation(ctx, "SERVICE action on", name);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+    }
 
     SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
     if (!scm) { ctx->PrintStatus(ctx, 'E', "SCMFAIL", "Unable to open SCM"); return 1; }
@@ -1450,7 +1478,10 @@ static int WslCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char 
         ReportDryRun(ctx, "execute", msg);
         return 0;
     }
-    if (mutating && confirm && ConfirmMutation(ctx, "WSL", act) <= 0) return 0;
+    if (mutating && confirm) {
+        int confirmed = ConfirmMutation(ctx, "WSL", act);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+    }
     if (ctx->verify_image || quals->HasQualifier(quals, "LOG")) printf("  %s\n", cmd);
     return LaunchExternalApplication(ctx, cmd);
 }

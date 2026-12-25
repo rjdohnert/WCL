@@ -151,6 +151,14 @@ int UnsupportedCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         return 0;
     }
     if (_stricmp(command->verb, "DEALLOCATE") == 0) {
+        if (quals->HasQualifier(quals, "ALL")) {
+            if (quals->HasQualifier(quals, "DRYRUN")) {
+                ReportDryRun(ctx, "release all Windows volume references", "all drives");
+                return 0;
+            }
+            printf("Windows mapping for /ALL: no exclusive device leases were held; nothing to release.\n");
+            return 0;
+        }
         if (argc != 2) {
             ctx->PrintStatus(ctx, 'E', "INSFARG", "DEALLOCATE requires a Windows drive letter or /ALL");
             return 1;

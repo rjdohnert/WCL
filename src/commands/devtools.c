@@ -136,6 +136,9 @@ static int DevTools_CompileCxx(ExecutionContext *ctx, const char *verb, bool is_
         if (quals->HasQualifier(quals, "OPTIMIZE")) AppendString(cmd, sizeof(cmd), " /O2");
         if (quals->HasQualifier(quals, "NOOPTIMIZE")) AppendString(cmd, sizeof(cmd), " /Od");
         if (quals->HasQualifier(quals, "DEBUG")) AppendString(cmd, sizeof(cmd), " /Zi");
+    if (quals->HasQualifier(quals, "LIST")) {
+        AppendString(cmd, sizeof(cmd), " /Fl");
+    }
         if (quals->HasQualifier(quals, "WARNINGS")) AppendString(cmd, sizeof(cmd), " /W4");
         if (quals->HasQualifier(quals, "STANDARD")) {
             char f[64];
@@ -146,6 +149,9 @@ static int DevTools_CompileCxx(ExecutionContext *ctx, const char *verb, bool is_
             char f[MAX_PATH + 8];
             snprintf(f, sizeof(f), "/Fo%s", quals->GetQualifierValue(quals, "OBJECT"));
             DevTools_AppendQuoted(cmd, sizeof(cmd), f);
+        }
+        if (quals->HasQualifier(quals, "LIST")) {
+            AppendString(cmd, sizeof(cmd), " /FA");
         }
         if (quals->HasQualifier(quals, "INCLUDE")) {
             char f[MAX_PATH + 8];
@@ -159,6 +165,7 @@ static int DevTools_CompileCxx(ExecutionContext *ctx, const char *verb, bool is_
         }
     } else {
         if (quals->HasQualifier(quals, "PREPROCESS")) AppendString(cmd, sizeof(cmd), " -E");
+        else if (quals->HasQualifier(quals, "LIST")) AppendString(cmd, sizeof(cmd), " -S");
         else if (quals->HasQualifier(quals, "OBJECT")) AppendString(cmd, sizeof(cmd), " -c");
         if (quals->HasQualifier(quals, "OPTIMIZE")) AppendString(cmd, sizeof(cmd), " -O2");
         if (quals->HasQualifier(quals, "NOOPTIMIZE")) AppendString(cmd, sizeof(cmd), " -O0");
@@ -301,6 +308,9 @@ static int MacroCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         DevTools_AppendQuoted(cmd, sizeof(cmd), f);
     }
     if (quals->HasQualifier(quals, "DEBUG")) AppendString(cmd, sizeof(cmd), " /Zi");
+    if (quals->HasQualifier(quals, "LIST")) {
+        AppendString(cmd, sizeof(cmd), " /Fl");
+    }
     if (quals->HasQualifier(quals, "INCLUDE")) {
         char f[MAX_PATH + 8];
         snprintf(f, sizeof(f), "/I%s", quals->GetQualifierValue(quals, "INCLUDE"));
@@ -404,7 +414,11 @@ static int LibraryCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     if (quals->HasQualifier(quals, "LIST")) {
         AppendString(cmd, sizeof(cmd), " /LIST");
     }
-    if (quals->HasQualifier(quals, "EXTRACT") && argc >= 3) {
+    if (quals->HasQualifier(quals, "EXTRACT")) {
+        if (argc < 3) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "LIBRARY /EXTRACT requires a library file and member name");
+            return 1;
+        }
         char f[MAX_PATH + 12];
         snprintf(f, sizeof(f), "/EXTRACT:%s", argv[2]);
         DevTools_AppendQuoted(cmd, sizeof(cmd), f);
@@ -415,10 +429,13 @@ static int LibraryCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         char f[MAX_PATH + 8];
         snprintf(f, sizeof(f), "/OUT:%s", quals->GetQualifierValue(quals, "OUTPUT"));
         DevTools_AppendQuoted(cmd, sizeof(cmd), f);
-    } else if (quals->HasQualifier(quals, "CREATE") && argc >= 2) {
+    } else if ((quals->HasQualifier(quals, "CREATE") || quals->HasQualifier(quals, "REPLACE")) && argc >= 2) {
         char f[MAX_PATH + 8];
         snprintf(f, sizeof(f), "/OUT:%s", argv[1]);
         DevTools_AppendQuoted(cmd, sizeof(cmd), f);
+        if (quals->HasQualifier(quals, "REPLACE") && GetFileAttributesA(argv[1]) != INVALID_FILE_ATTRIBUTES) {
+            DevTools_AppendQuoted(cmd, sizeof(cmd), argv[1]);
+        }
         for (int i = 2; i < argc; ++i) {
             if (argv[i][0] != '/') DevTools_AppendQuoted(cmd, sizeof(cmd), argv[i]);
         }
@@ -480,11 +497,14 @@ static int MmsCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char 
     (void)self;
     bool use_ninja = (GetFileAttributesA("build.ninja") != INVALID_FILE_ATTRIBUTES) &&
                      !quals->HasQualifier(quals, "DESCRIPTION") &&
+                     !quals->HasQualifier(quals, "MACRO") &&
                      !quals->HasQualifier(quals, "MSVC");
     char tool[MAX_PATH];
     if (use_ninja && DevTools_FindTool("ninja.exe", false, tool, sizeof(tool))) {
         char cmd[WCL_MAX_INPUT]; cmd[0] = '\0';
         DevTools_AppendQuoted(cmd, sizeof(cmd), tool);
+        if (quals->HasQualifier(quals, "IGNORE")) AppendString(cmd, sizeof(cmd), " -k 0");
+        if (quals->HasQualifier(quals, "VERIFY")) AppendString(cmd, sizeof(cmd), " -n");
         if (quals->HasQualifier(quals, "TARGET")) DevTools_AppendQuoted(cmd, sizeof(cmd), quals->GetQualifierValue(quals, "TARGET"));
         for (int i = 1; i < argc; ++i) {
             if (argv[i][0] != '/') DevTools_AppendQuoted(cmd, sizeof(cmd), argv[i]);

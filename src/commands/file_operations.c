@@ -504,8 +504,9 @@ int CopyCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
         }
 
         DWORD attr = GetFileAttributesA(dst_path);
+        size_t dlen = strlen(dst_path);
         if ((attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ||
-            dst_path[strlen(dst_path) - 1] == '\\' || dst_path[strlen(dst_path) - 1] == '/' ||
+            (dlen > 0 && (dst_path[dlen - 1] == '\\' || dst_path[dlen - 1] == '/')) ||
             strcmp(dst_path, ".") == 0) {
             const char *last_slash = strrchr(url, '/');
             const char *fname = (last_slash && *(last_slash + 1)) ? last_slash + 1 : "download.dat";
@@ -514,7 +515,12 @@ int CopyCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
             char *q = strchr(clean_fname, '?');
             if (q) *q = '\0';
             char combined[MAX_PATH];
-            snprintf(combined, sizeof(combined), "%s\\%s", dst_path, clean_fname);
+            bool has_sep = (dlen > 0 && (dst_path[dlen - 1] == '\\' || dst_path[dlen - 1] == '/'));
+            int n = snprintf(combined, sizeof(combined), "%s%s%s", dst_path, has_sep ? "" : "\\", clean_fname);
+            if (n < 0 || (size_t)n >= sizeof(combined)) {
+                ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Download destination path exceeds the supported length");
+                return 1;
+            }
             CopyString(dst_path, sizeof(dst_path), combined);
         }
 
@@ -1758,24 +1764,29 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
     if (quals->HasQualifier(quals, "DRYRUN")) {
         if (output_qualifier && output_qualifier->has_value &&
             output_qualifier->value[0] && !suppress_output) {
-            if (has_wildcard) {
+            if (has_wildcard || opts.recursive) {
                 ctx->PrintStatus(ctx, 'E', "IVQUAL",
-                    "SEARCH/OUTPUT with wildcard input is not supported by this Windows mapping");
+                    "SEARCH/OUTPUT with wildcard/recursive input is not supported by this Windows mapping");
                 return 1;
             }
-            char input_full[MAX_PATH];
             char output_path[MAX_PATH];
-            char output_full[MAX_PATH];
-            if (!GetFullPathNameA(filePath, sizeof(input_full), input_full, NULL) ||
-                !ResolveFileSpecification(ctx, output_qualifier->value, true,
-                    output_path, sizeof(output_path)) ||
-                !GetFullPathNameA(output_path, sizeof(output_full), output_full, NULL)) {
+            if (!ResolveFileSpecification(ctx, output_qualifier->value, true,
+                    output_path, sizeof(output_path))) {
                 ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "SEARCH output specification is too long");
                 return 1;
             }
-            if (_stricmp(input_full, output_full) == 0) {
-                ctx->PrintStatus(ctx, 'E', "IVQUAL", "SEARCH/OUTPUT cannot overwrite its input file");
-                return 1;
+            if (!is_stdin) {
+                char input_full[MAX_PATH];
+                char output_full[MAX_PATH];
+                if (!GetFullPathNameA(filePath, sizeof(input_full), input_full, NULL) ||
+                    !GetFullPathNameA(output_path, sizeof(output_full), output_full, NULL)) {
+                    ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "SEARCH output specification is too long");
+                    return 1;
+                }
+                if (_stricmp(input_full, output_full) == 0) {
+                    ctx->PrintStatus(ctx, 'E', "IVQUAL", "SEARCH/OUTPUT cannot overwrite its input file");
+                    return 1;
+                }
             }
             char target[WCL_MAX_INPUT];
             int length = snprintf(target, sizeof(target), "%s -> %s", filePath, output_path);
@@ -2223,24 +2234,58 @@ int PrintCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **arg
     }
 
     char path[MAX_PATH];
+    bool is_stdin_temp = false;
     if (_stricmp(argv[1], "SYS$INPUT") == 0 || strcmp(argv[1], "-") == 0) {
-        CopyString(path, sizeof(path), "SYS$INPUT");
+        char temp_dir[MAX_PATH];
+        if (!GetTempPathA(sizeof(temp_dir), temp_dir) ||
+            !GetTempFileNameA(temp_dir, "wpr", 0, path)) {
+            ctx->PrintStatus(ctx, 'E', "PRINTFAIL", "Unable to create temporary file for SYS$INPUT");
+            return 1;
+        }
+        char txt_path[MAX_PATH];
+        int pn = snprintf(txt_path, sizeof(txt_path), "%s.txt", path);
+        DeleteFileA(path);
+        if (pn < 0 || (size_t)pn >= sizeof(txt_path)) {
+            ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Temporary print path exceeds the supported length");
+            return 1;
+        }
+        CopyString(path, sizeof(path), txt_path);
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            ReportDryRun(ctx, "spool SYS$INPUT and submit to Windows print action", path);
+            return 0;
+        }
+        FILE *tf = NULL;
+        if (fopen_s(&tf, path, "wb") != 0 || !tf) {
+            ctx->PrintStatus(ctx, 'E', "PRINTFAIL", "Unable to open temporary print spool file");
+            return 1;
+        }
+        char buf[4096];
+        size_t nr;
+        while ((nr = fread(buf, 1, sizeof(buf), stdin)) > 0) fwrite(buf, 1, nr, tf);
+        fclose(tf);
+        clearerr(stdin);
+        is_stdin_temp = true;
     } else if (!ResolveFileSpecification(ctx, argv[1], false, path, sizeof(path))) {
         ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Expanded file specification exceeds the supported length");
         return 1;
     }
     DWORD attributes = GetFileAttributesA(path);
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (is_stdin_temp) DeleteFileA(path);
         ctx->PrintStatus(ctx, 'E', "FILENOTFND", "Printable file was not found");
         return 1;
     }
     if (quals->HasQualifier(quals, "DRYRUN")) {
         ReportDryRun(ctx, "submit to the associated Windows print action", path);
+        if (is_stdin_temp) DeleteFileA(path);
         return 0;
     }
     if (quals->HasQualifier(quals, "CONFIRM")) {
         int confirmed = ConfirmMutation(ctx, "Print", path);
-        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        if (confirmed <= 0) {
+            if (is_stdin_temp) DeleteFileA(path);
+            return confirmed < 0 ? 1 : 0;
+        }
     }
 
     HMODULE shell = LoadLibraryA("shell32.dll");
@@ -2292,7 +2337,10 @@ static int MkdirCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         return 1;
     }
     if (quals->HasQualifier(quals, "DRYRUN")) { ReportDryRun(ctx, "create directory", target); return 0; }
-    if (quals->HasQualifier(quals, "CONFIRM") && ConfirmMutation(ctx, "Create directory", target) <= 0) return 0;
+    if (quals->HasQualifier(quals, "CONFIRM")) {
+        int confirmed = ConfirmMutation(ctx, "Create directory", target);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+    }
     if (!CreateDirectoryA(target, NULL)) {
         ctx->PrintStatus(ctx, 'E', "MKDIRFAIL", "Unable to create specified directory");
         return 1;
@@ -2325,8 +2373,10 @@ static int RmdirCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, cha
         ctx->PrintStatus(ctx, 'E', "NODIR", "Specified path is not an existing directory");
         return 1;
     }
-    if (quals->HasQualifier(quals, "CONFIRM") &&
-        ConfirmMutation(ctx, recursive ? "Remove directory tree" : "Remove directory", target) <= 0) return 0;
+    if (quals->HasQualifier(quals, "CONFIRM")) {
+        int confirmed = ConfirmMutation(ctx, recursive ? "Remove directory tree" : "Remove directory", target);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+    }
     if (recursive) {
         int files_del = 0, dirs_del = 0;
         if (!DeleteDirectoryTreeRecursive(target, quals->HasQualifier(quals, "LOG"), &files_del, &dirs_del)) {

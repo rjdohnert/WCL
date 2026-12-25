@@ -401,8 +401,6 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         supports_confirm = true;
         supports_dryrun = true;
         supports_log = true;
-    } else if (_stricmp(verb, "CREATE") == 0) {
-        allowed[allowed_count++] = "DIRECTORY";
     } else if (_stricmp(verb, "MKDIR") == 0) {
         allowed[allowed_count++] = "LOG";
         allowed[allowed_count++] = "CONFIRM";
@@ -453,10 +451,6 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
     } else if (_stricmp(verb, "ALLOCATE") == 0) {
         allowed[allowed_count++] = "DRYRUN";
         supports_dryrun = true;
-        if (_stricmp(verb, "SPAWN") == 0) {
-            allowed[allowed_count++] = "WAIT";
-            allowed[allowed_count++] = "NOTIFY";
-        }
     } else if (_stricmp(verb, "MOUNT") == 0 || _stricmp(verb, "DISMOUNT") == 0) {
         allowed[allowed_count++] = "CONFIRM";
         allowed[allowed_count++] = "DRYRUN";
@@ -575,6 +569,7 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "LOG";
         supports_log = true;
     } else if (_stricmp(verb, "SYNCHRONIZE") == 0) {
+        allowed[allowed_count++] = "ENTRY";
         allowed[allowed_count++] = "ID";
         allowed[allowed_count++] = "IDENTIFICATION";
         allowed[allowed_count++] = "TIMEOUT";
@@ -587,10 +582,6 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "KEY";
         allowed[allowed_count++] = "DRYRUN";
         supports_dryrun = true;
-        if (_stricmp(verb, "SPAWN") == 0) {
-            allowed[allowed_count++] = "WAIT";
-            allowed[allowed_count++] = "NOTIFY";
-        }
     } else if (_stricmp(verb, "DISCONNECT") == 0) {
         allowed[allowed_count++] = "SESSION";
     } else if (_stricmp(verb, "PING") == 0) {
@@ -667,10 +658,6 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "EXACT";
     } else if (_stricmp(verb, "AWK") == 0) {
         allowed[allowed_count++] = "DELIM";
-        if (_stricmp(verb, "SPAWN") == 0) {
-            allowed[allowed_count++] = "WAIT";
-            allowed[allowed_count++] = "NOTIFY";
-        }
     } else if (_stricmp(verb, "RECALL") == 0) {
         allowed[allowed_count++] = "ALL";
         allowed[allowed_count++] = "PAGE";
@@ -755,6 +742,8 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "STORE";
         allowed[allowed_count++] = "MACHINE";
         allowed[allowed_count++] = "DAYS";
+        allowed[allowed_count++] = "CONFIRM";
+        allowed[allowed_count++] = "DRYRUN";
         supports_confirm = true;
         supports_dryrun = true;
     } else if (_stricmp(verb, "ELEVATE") == 0) {
@@ -1002,6 +991,7 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
             MatchesPrefix(name, "PAGE") || MatchesPrefix(name, "DISPLAY") ||
             MatchesPrefix(name, "OPTIMIZE");
         if (supports_log && MatchesPrefix(name, "LOG")) valid_negated = true;
+        if (is_submit && MatchesPrefix(name, "LOG_FILE")) valid_negated = true;
         if (MatchesPrefix(name, "DUPLICATES") || MatchesPrefix(name, "PUNCTUATION")) valid_negated = true;
         if ((is_type || is_search) &&
             (MatchesPrefix(name, "OUTPUT") || MatchesPrefix(name, "EXACT") ||
@@ -1071,6 +1061,9 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
             MatchesPrefix(name, "METHOD") || MatchesPrefix(name, "HEADER") ||
             MatchesPrefix(name, "PROXY") || MatchesPrefix(name, "BYPASS") ||
             MatchesPrefix(name, "DELIM") ||
+            MatchesPrefix(name, "ENTRY") ||
+            MatchesPrefix(name, "BEGINNING") ||
+            MatchesPrefix(name, "ENDING") ||
             MatchesPrefix(name, "LOG_FILE") ||
             MatchesPrefix(name, "SECURITY")) {
             value_allowed = true;

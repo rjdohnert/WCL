@@ -205,8 +205,13 @@ static int SyntaxCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
                 sub_depth--;
             }
         } else if (_stricmp(tok1, "IF") == 0) {
-            /* Block IF ends line with THEN (ignoring trailing comment) */
-            char *cmt = strchr(rest, '!');
+            /* Block IF ends line with THEN (ignoring trailing comment outside quotes) */
+            bool in_str = false;
+            char *cmt = NULL;
+            for (char *s = rest; *s; ++s) {
+                if (*s == '"') in_str = !in_str;
+                else if (*s == '!' && !in_str) { cmt = s; break; }
+            }
             size_t rlen = cmt ? (size_t)(cmt - rest) : strlen(rest);
             while (rlen > 0 && isspace((unsigned char)rest[rlen - 1])) rlen--;
             if (rlen >= 4 && _strnicmp(rest + rlen - 4, "THEN", 4) == 0 &&
@@ -512,8 +517,9 @@ static int KeystoreCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, 
             ReportDryRun(ctx, "keystore import", desc);
             return 0;
         }
-        if (quals->HasQualifier(quals, "CONFIRM") && ConfirmMutation(ctx, "Import certificate", in_path) <= 0) {
-            return 0;
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, "Import certificate", in_path);
+            if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
         }
         FILE *f = fopen(in_path, "rb");
         if (!f) { ctx->PrintStatus(ctx, 'E', "OPENIN", "Unable to open certificate file"); return 1; }
@@ -523,8 +529,13 @@ static int KeystoreCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, 
         if (sz <= 0 || sz > 65536) { fclose(f); ctx->PrintStatus(ctx, 'E', "INVCERT", "Invalid certificate size"); return 1; }
         BYTE *buf = (BYTE*)malloc((size_t)sz);
         if (!buf) { fclose(f); return 1; }
-        fread(buf, 1, (size_t)sz, f);
+        size_t nread = fread(buf, 1, (size_t)sz, f);
         fclose(f);
+        if (nread != (size_t)sz) {
+            free(buf);
+            ctx->PrintStatus(ctx, 'E', "READFAIL", "Unable to read full certificate file");
+            return 1;
+        }
 
         HCERTSTORE hStore = KS_OpenStore(quals, &store_name, &machine);
         if (!hStore) { free(buf); ctx->PrintStatus(ctx, 'E', "CERTFAIL", "Cannot open certificate store for write"); return 1; }

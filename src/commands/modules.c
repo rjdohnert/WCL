@@ -206,16 +206,32 @@ static int FindModuleByName(const char *name) {
     return -1;
 }
 
-static void RemoveVerbFromRegistry(CommandRegistry *reg, const char *verb) {
-    if (!reg || !verb) return;
+static void RemoveCommandPtrFromRegistry(CommandRegistry *reg, const ICommand *target) {
+    if (!reg || !target) return;
     for (int i = 0; i < reg->count; ++i) {
-        const char *v = reg->commands[i]->vptr->GetVerb(reg->commands[i]);
-        if (_stricmp(v, verb) == 0) {
+        if (reg->commands[i] == target) {
             for (int j = i; j < reg->count - 1; ++j) {
                 reg->commands[j] = reg->commands[j + 1];
             }
             reg->commands[--reg->count] = NULL;
             return;
+        }
+    }
+}
+
+static void RemoveModuleVerbsFromRegistry(CommandRegistry *reg, int mslot, WclModuleKind kind) {
+    if (!reg) return;
+    if (kind == MOD_KIND_SCRIPT) {
+        for (int i = 0; i < WCL_MAX_MODULE_VERBS; ++i) {
+            if (g_script_verbs[i].active && g_script_verbs[i].module_index == mslot) {
+                RemoveCommandPtrFromRegistry(reg, (ICommand*)&g_script_verbs[i]);
+            }
+        }
+    } else {
+        for (int i = 0; i < WCL_MAX_MODULE_VERBS; ++i) {
+            if (g_dll_verbs[i].active && g_dll_verbs[i].module_index == mslot) {
+                RemoveCommandPtrFromRegistry(reg, (ICommand*)&g_dll_verbs[i]);
+            }
         }
     }
 }
@@ -331,8 +347,8 @@ static int LoadScriptModule(ExecutionContext *ctx, CommandRegistry *reg, const c
     fclose(f);
 
     if (FindModuleByName(m->name) >= 0) {
-        /* Duplicate module name: clean up verbs */
-        for (int i = 0; i < m->verb_count; ++i) RemoveVerbFromRegistry(reg, m->verbs[i]);
+        /* Duplicate module name: clean up only this module's verbs */
+        RemoveModuleVerbsFromRegistry(reg, mslot, MOD_KIND_SCRIPT);
         for (int i = 0; i < WCL_MAX_MODULE_VERBS; ++i) {
             if (g_script_verbs[i].active && g_script_verbs[i].module_index == mslot) {
                 g_script_verbs[i].active = false;
@@ -396,7 +412,7 @@ static int LoadDllModule(ExecutionContext *ctx, CommandRegistry *reg, const char
     g_loading_module_index = -1;
 
     if (rc != 0) {
-        for (int i = 0; i < m->verb_count; ++i) RemoveVerbFromRegistry(reg, m->verbs[i]);
+        RemoveModuleVerbsFromRegistry(reg, mslot, MOD_KIND_DLL);
         for (int i = 0; i < WCL_MAX_MODULE_VERBS; ++i) {
             if (g_dll_verbs[i].active && g_dll_verbs[i].module_index == mslot) {
                 for (size_t q = 0; q < g_dll_verbs[i].qualifier_count; ++q) {
@@ -426,9 +442,7 @@ static int UnloadModule(ExecutionContext *ctx, CommandRegistry *reg, const char 
         return 1;
     }
     LoadedModule *m = &g_modules[idx];
-    for (int i = 0; i < m->verb_count; ++i) {
-        RemoveVerbFromRegistry(reg, m->verbs[i]);
-    }
+    RemoveModuleVerbsFromRegistry(reg, idx, m->kind);
     if (m->kind == MOD_KIND_SCRIPT) {
         for (int i = 0; i < WCL_MAX_MODULE_VERBS; ++i) {
             if (g_script_verbs[i].active && g_script_verbs[i].module_index == idx) {
@@ -483,7 +497,11 @@ typedef struct ModuleCommand { ICommand base; } ModuleCommand;
 static int ModuleCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
     CommandRegistry *reg = (CommandRegistry*)ctx->registry;
-    bool log = !quals->HasQualifier(quals, "NOLOG");
+    bool log = true;
+    for (int i = 0; i < quals->count; ++i) {
+        if (MatchesPrefix(quals->items[i].name, "LOG")) log = true;
+        else if (MatchesPrefix(quals->items[i].name, "NOLOG")) log = false;
+    }
     bool dryrun = quals->HasQualifier(quals, "DRYRUN");
     const char *action = (argc >= 2) ? argv[1] : "LIST";
 
