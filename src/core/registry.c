@@ -315,6 +315,12 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "DRYRUN";
         supports_confirm = true;
         supports_dryrun = true;
+    } else if (_stricmp(verb, "KILL") == 0) {
+        allowed[allowed_count++] = "FORCE";
+        allowed[allowed_count++] = "CONFIRM";
+        allowed[allowed_count++] = "DRYRUN";
+        supports_confirm = true;
+        supports_dryrun = true;
     } else if (is_close) {
         allowed[allowed_count++] = "DISPOSITION";
         allowed[allowed_count++] = "CONFIRM";
@@ -1107,11 +1113,10 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
                            MatchesPrefix(name, "BEFORE") || MatchesPrefix(name, "AFTER") ||
                            MatchesPrefix(name, "CONTEXT")));
         if (is_stop && MatchesPrefix(name, "IDENTIFICATION")) {
-            unsigned long process_id;
-            if (!IsNumericVersion(quals->items[i].value, &process_id) || !process_id ||
-                process_id > MAXDWORD) {
+            DWORD process_id = 0;
+            if (!ParseWclPid(quals->items[i].value, &process_id)) {
                 ctx->PrintStatus(ctx, 'E', "IVQUAL",
-                    "/IDENTIFICATION requires a positive decimal Windows process ID");
+                    "/IDENTIFICATION requires a positive Windows PID (decimal, 0x-hex, or 8-digit OpenVMS hex)");
                 return false;
             }
         }

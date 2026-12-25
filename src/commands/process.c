@@ -1150,8 +1150,9 @@ const char* StopCmd_GetHelp(ICommand *self) {
     (void)self;
     return "STOP process-image-name | STOP/IDENTIFICATION=pid\n"
            "  Terminates one local Windows process. Use the executable image name (for example, notepad.exe)\n"
-           "  or its positive decimal Windows process ID. A name must match exactly and uniquely; use /ID=pid\n"
-           "  when multiple processes share an image name. A target is required; STOP cannot terminate WCL itself.\n"
+           "  or its positive Windows process ID (decimal, 0x-hex, or 8-digit OpenVMS hex from SHOW SYSTEM/MONITOR).\n"
+           "  A name must match exactly and uniquely; use /ID=pid when multiple processes share an image name.\n"
+           "  A target is required; STOP cannot terminate WCL itself.\n"
            "  WCL extensions: /CONFIRM prompts Y/N; /NOCONFIRM is the default and noninteractive confirmation fails closed.\n"
            "  /DRYRUN previews without terminating the target.\n"
            "  Termination is immediate and does not provide graceful application shutdown. Windows access controls\n"
@@ -1166,6 +1167,104 @@ static const ICommandVTable StopCmd_VTable = {
     StopCmd_GetHelp
 };
 
+/* ----------------------------------------------------------------------------
+ * Built-in Command: KILL (accepts decimal, 0x-hex, or 8-digit OpenVMS hex PID)
+ * ---------------------------------------------------------------------------- */
+typedef struct KillCommand {
+    struct ICommand base;
+} KillCommand;
+
+static int KillCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
+    QualifierList *quals) {
+    (void)self;
+    int arg_idx = 1;
+    if (arg_idx < argc && (strcmp(argv[arg_idx], "-9") == 0 ||
+                           _stricmp(argv[arg_idx], "-KILL") == 0 ||
+                           _stricmp(argv[arg_idx], "-SIGKILL") == 0 ||
+                           _stricmp(argv[arg_idx], "-TERM") == 0 ||
+                           _stricmp(argv[arg_idx], "-SIGTERM") == 0 ||
+                           strcmp(argv[arg_idx], "-15") == 0)) {
+        arg_idx++;
+    }
+    if (arg_idx >= argc) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: KILL [-9] <pid | 0xHEX | 0000HEX | image-name> [/FORCE] [/CONFIRM] [/DRYRUN]");
+        return 1;
+    }
+
+    int failures = 0;
+    for (int i = arg_idx; i < argc; ++i) {
+        const char *tok = argv[i];
+        DWORD pid = 0;
+        bool by_pid = ParseWclPid(tok, &pid);
+        char image_name[MAX_PATH] = "";
+        if (!ResolveStopTarget(ctx, by_pid ? NULL : tok, pid, by_pid,
+                &pid, image_name, sizeof(image_name))) {
+            failures++;
+            continue;
+        }
+        if (pid == GetCurrentProcessId()) {
+            ctx->PrintStatus(ctx, 'E', "SELFSTOP", "KILL cannot terminate the active WCL process");
+            failures++;
+            continue;
+        }
+        char target[MAX_PATH + 48];
+        snprintf(target, sizeof(target), "%s (PID %lu / 0x%08lX)", image_name,
+            (unsigned long)pid, (unsigned long)pid);
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            ReportDryRun(ctx, "terminate process", target);
+            continue;
+        }
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, "Terminate process", target);
+            if (confirmed <= 0) { if (confirmed < 0) failures++; continue; }
+        }
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!process) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "Unable to open process %s (Windows error %lu; run elevated?)",
+                target, (unsigned long)GetLastError());
+            ctx->PrintStatus(ctx, 'E', "KILLFAIL", msg);
+            failures++;
+            continue;
+        }
+        if (!TerminateProcess(process, ERROR_PROCESS_ABORTED)) {
+            DWORD err = GetLastError();
+            CloseHandle(process);
+            char msg[200];
+            snprintf(msg, sizeof(msg), "Unable to terminate process %s (Windows error %lu)",
+                target, (unsigned long)err);
+            ctx->PrintStatus(ctx, 'E', "KILLFAIL", msg);
+            failures++;
+            continue;
+        }
+        DWORD wait_rc = WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+        if (wait_rc != WAIT_OBJECT_0) {
+            ctx->PrintStatus(ctx, 'E', "KILLWAIT", "Termination requested, but Windows did not confirm process exit");
+            failures++;
+            continue;
+        }
+        printf("%%KILL-S-TERMINATED, Terminated %s\n", target);
+    }
+    return failures ? 1 : 0;
+}
+
+static const char* KillCmd_GetVerb(ICommand *self) { (void)self; return "KILL"; }
+static const char* KillCmd_GetSummary(ICommand *self) { (void)self; return "Terminates Windows processes by decimal PID, OpenVMS hex PID, or image name."; }
+static const char* KillCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "KILL [-9] <pid | 0xHEX | 0000HEX | image-name> [/FORCE] [/CONFIRM] [/DRYRUN]\n"
+           "  Accepts decimal PIDs (e.g. 9224), 0x-hex (0x2408), or 8-digit OpenVMS hex PIDs copied\n"
+           "  directly from SHOW SYSTEM / MONITOR (e.g. 00002408, 00000CA8), or an image name.";
+}
+static const ICommandVTable KillCmd_VTable = {
+    { NULL, NULL },
+    KillCmd_Execute,
+    KillCmd_GetVerb,
+    KillCmd_GetSummary,
+    KillCmd_GetHelp
+};
+
 void RegisterProcessCommands(CommandRegistry *registry) {
     static DefineCommand define = { { &DefineCmd_VTable, 1 } };
     static AssignCommand assign = { { &AssignCmd_VTable, 1 } };
@@ -1173,10 +1272,12 @@ void RegisterProcessCommands(CommandRegistry *registry) {
     static SetCommand set = { { &SetCmd_VTable, 1 } };
     static SpawnCommand spawn = { { &SpawnCmd_VTable, 1 } };
     static StopCommand stop = { { &StopCmd_VTable, 1 } };
+    static KillCommand kill = { { &KillCmd_VTable, 1 } };
     registry->Register(registry, (ICommand*)&define);
     registry->Register(registry, (ICommand*)&assign);
     registry->Register(registry, (ICommand*)&deassign);
     registry->Register(registry, (ICommand*)&set);
     registry->Register(registry, (ICommand*)&spawn);
     registry->Register(registry, (ICommand*)&stop);
+    registry->Register(registry, (ICommand*)&kill);
 }
