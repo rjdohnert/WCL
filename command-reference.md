@@ -907,15 +907,19 @@
 
 ---
 
-### START / STOP
+### START / STOP / KILL
 **Syntax:** `START [service-name] [/SERVICE] [/QUEUE]`  
 **Syntax:** `STOP process-name | /IDENTIFICATION=pid`  
-**Summary:** Starts Windows background services or terminates running processes.  
+**Syntax:** `KILL [-9] <pid | 0xHEX | 0000HEX | image-name> [/FORCE] [/CONFIRM] [/DRYRUN]`  
+**Summary:** Starts Windows background services or terminates running processes. Both `STOP /IDENTIFICATION` and `KILL` accept decimal PIDs, `0x`-hex PIDs, and 8-digit OpenVMS hex PIDs copied directly from `SHOW SYSTEM` or `MONITOR` (e.g., `00002408`, `00000CA8`).  
 * **Example:**  
   ```dcl
   $ START Spooler /SERVICE
   $ STOP /IDENTIFICATION=4210 /CONFIRM
+  $ STOP /IDENTIFICATION=00000CA8
   $ STOP notepad.exe
+  $ KILL 00002408
+  $ KILL -9 0x1B68 /DRYRUN
   ```
 
 ---
