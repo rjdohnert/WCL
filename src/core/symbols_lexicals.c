@@ -111,7 +111,26 @@ typedef enum LexicalFunction {
     LEXICAL_DEVICE,
     LEXICAL_PID,
     LEXICAL_DELTA_TIME,
-    LEXICAL_CLIPBOARD
+    LEXICAL_CLIPBOARD,
+    LEXICAL_REPLACE,
+    LEXICAL_TRIM,
+    LEXICAL_SPLIT_COUNT,
+    LEXICAL_REGEX_MATCH,
+    LEXICAL_REGEX_REPLACE,
+    LEXICAL_CSV,
+    LEXICAL_HASH,
+    LEXICAL_READ_LINE,
+    LEXICAL_LINE_COUNT,
+    LEXICAL_REALPATH,
+    LEXICAL_FILE_SIZE,
+    LEXICAL_TEMP,
+    LEXICAL_BASE64,
+    LEXICAL_URLENCODE,
+    LEXICAL_RANDOM,
+    LEXICAL_GETENV,
+    LEXICAL_HOSTNAME,
+    LEXICAL_RESOLVE,
+    LEXICAL_TIMESTAMP
 } LexicalFunction;
 
 bool ExpandSymbolsInternal(ExecutionContext *ctx, const char *source, char *dest,
@@ -302,6 +321,254 @@ bool EvaluateLexicalEnvironment(ExecutionContext *ctx, const char *item,
         return strlen(result) < capacity;
     }
     return false;
+}
+
+/* --- Helper routines for extended WCL lexicals --- */
+static bool LexIsWordChar(unsigned char c) { return isalnum(c) || c == '_'; }
+
+static size_t LexAtomLen(const char *p) {
+    if (!*p) return 0;
+    if (*p == '\\' && p[1]) return 2;
+    if (*p == '[') {
+        size_t i = 1;
+        if (p[i] == '^') i++;
+        if (p[i] == ']') i++;
+        while (p[i] && p[i] != ']') {
+            if (p[i] == '\\' && p[i + 1]) i += 2;
+            else i++;
+        }
+        return (p[i] == ']') ? i + 1 : 1;
+    }
+    return 1;
+}
+
+static bool LexMatchAtom(const char *atom, size_t alen, char ch) {
+    unsigned char uc = (unsigned char)ch;
+    if (uc == '\0' || ch == '\n' || ch == '\r') return false;
+    if (alen == 1 && atom[0] == '.') return true;
+    if (alen == 2 && atom[0] == '\\') {
+        switch (atom[1]) {
+            case 'd': return isdigit(uc) != 0;
+            case 'D': return isdigit(uc) == 0;
+            case 'w': return LexIsWordChar(uc);
+            case 'W': return !LexIsWordChar(uc);
+            case 's': return isspace(uc) != 0;
+            case 'S': return isspace(uc) == 0;
+            default:  return atom[1] == ch;
+        }
+    }
+    if (alen >= 2 && atom[0] == '[' && atom[alen - 1] == ']') {
+        bool neg = false;
+        size_t i = 1;
+        if (i < alen - 1 && atom[i] == '^') { neg = true; i++; }
+        bool found = false;
+        while (i < alen - 1) {
+            char c1 = atom[i++];
+            if (c1 == '\\' && i < alen - 1) c1 = atom[i++];
+            if (i + 1 < alen - 1 && atom[i] == '-') {
+                i++;
+                char c2 = atom[i++];
+                if (c2 == '\\' && i < alen - 1) c2 = atom[i++];
+                if (ch >= c1 && ch <= c2) found = true;
+            } else if (c1 == ch) {
+                found = true;
+            }
+        }
+        return neg ? !found : found;
+    }
+    return atom[0] == ch;
+}
+
+static bool LexRegexHere(const char *pat, const char *text, const char **end_out) {
+    while (*pat) {
+        if (*pat == '$' && pat[1] == '\0') {
+            if (*text == '\0' || *text == '\r' || *text == '\n') {
+                if (end_out) *end_out = text;
+                return true;
+            }
+            return false;
+        }
+        size_t alen = LexAtomLen(pat);
+        if (alen == 0) return false;
+        char quant = pat[alen];
+        if (quant == '*' || quant == '+' || quant == '?') {
+            const char *rest = pat + alen + 1;
+            if (quant == '?') {
+                if (LexMatchAtom(pat, alen, *text) && LexRegexHere(rest, text + 1, end_out)) return true;
+                return LexRegexHere(rest, text, end_out);
+            }
+            size_t min_reps = (quant == '+') ? 1 : 0;
+            size_t count = 0;
+            while (LexMatchAtom(pat, alen, text[count])) count++;
+            while (count >= min_reps) {
+                if (LexRegexHere(rest, text + count, end_out)) return true;
+                if (count == 0) break;
+                count--;
+            }
+            return false;
+        }
+        if (!LexMatchAtom(pat, alen, *text)) return false;
+        pat += alen;
+        text++;
+    }
+    if (end_out) *end_out = text;
+    return true;
+}
+
+static bool LexRegexFind(const char *text, size_t offset, const char *pat, size_t *mstart, size_t *mlen) {
+    size_t tlen = strlen(text);
+    if (offset > tlen) return false;
+    if (pat[0] == '^') {
+        if (offset != 0) return false;
+        const char *end = NULL;
+        if (LexRegexHere(pat + 1, text, &end)) {
+            *mstart = 0;
+            *mlen = (size_t)(end - text);
+            return true;
+        }
+        return false;
+    }
+    for (size_t i = offset; i <= tlen; ++i) {
+        const char *end = NULL;
+        if (LexRegexHere(pat, text + i, &end)) {
+            *mstart = i;
+            *mlen = (size_t)(end - (text + i));
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool LexBase64Encode(const unsigned char *in, size_t len, char *out, size_t cap) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = ((unsigned int)in[i]) << 16;
+        if (i + 1 < len) v |= ((unsigned int)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (unsigned int)in[i + 2];
+        if (o + 4 >= cap) return false;
+        out[o++] = tbl[(v >> 18) & 0x3F];
+        out[o++] = tbl[(v >> 12) & 0x3F];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 0x3F] : '=';
+        out[o++] = (i + 2 < len) ? tbl[v & 0x3F] : '=';
+    }
+    if (o >= cap) return false;
+    out[o] = '\0';
+    return true;
+}
+
+static int LexB64Val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool LexBase64Decode(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    int buf[4];
+    int n = 0;
+    for (const char *p = in; *p; ++p) {
+        if (isspace((unsigned char)*p)) continue;
+        if (*p == '=') {
+            buf[n++] = -2;
+        } else {
+            int v = LexB64Val(*p);
+            if (v < 0) return false;
+            buf[n++] = v;
+        }
+        if (n == 4) {
+            if (buf[0] < 0 || buf[1] < 0) return false;
+            if (o + 1 >= cap) return false;
+            out[o++] = (char)((buf[0] << 2) | (buf[1] >> 4));
+            if (buf[2] >= 0) {
+                if (o + 1 >= cap) return false;
+                out[o++] = (char)(((buf[1] & 0x0F) << 4) | (buf[2] >> 2));
+                if (buf[3] >= 0) {
+                    if (o + 1 >= cap) return false;
+                    out[o++] = (char)(((buf[2] & 0x03) << 6) | buf[3]);
+                }
+            }
+            n = 0;
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
+
+typedef LONG (WINAPI *PFN_BCryptOpenAlgorithmProvider)(PVOID*, LPCWSTR, LPCWSTR, ULONG);
+typedef LONG (WINAPI *PFN_BCryptCloseAlgorithmProvider)(PVOID, ULONG);
+typedef LONG (WINAPI *PFN_BCryptGetProperty)(PVOID, LPCWSTR, PUCHAR, ULONG, ULONG*, ULONG);
+typedef LONG (WINAPI *PFN_BCryptCreateHash)(PVOID, PVOID*, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef LONG (WINAPI *PFN_BCryptHashData)(PVOID, PUCHAR, ULONG, ULONG);
+typedef LONG (WINAPI *PFN_BCryptFinishHash)(PVOID, PUCHAR, ULONG, ULONG);
+typedef LONG (WINAPI *PFN_BCryptDestroyHash)(PVOID);
+typedef LONG (WINAPI *PFN_BCryptGenRandom)(PVOID, PUCHAR, ULONG, ULONG);
+
+static bool LexHashFile(const char *path, const char *alg_name, char *hex_out, size_t hex_cap) {
+    LPCWSTR walg = L"SHA256";
+    if (alg_name && alg_name[0]) {
+        if (_stricmp(alg_name, "SHA256") == 0) walg = L"SHA256";
+        else if (_stricmp(alg_name, "SHA1") == 0) walg = L"SHA1";
+        else if (_stricmp(alg_name, "MD5") == 0) walg = L"MD5";
+        else if (_stricmp(alg_name, "SHA512") == 0) walg = L"SHA512";
+        else return false;
+    }
+    FILE *f = NULL;
+    if (fopen_s(&f, path, "rb") != 0 || !f) return false;
+
+    HMODULE hB = LoadLibraryA("bcrypt.dll");
+    if (!hB) { fclose(f); return false; }
+    PFN_BCryptOpenAlgorithmProvider pOpen = (PFN_BCryptOpenAlgorithmProvider)GetProcAddress(hB, "BCryptOpenAlgorithmProvider");
+    PFN_BCryptCloseAlgorithmProvider pClose = (PFN_BCryptCloseAlgorithmProvider)GetProcAddress(hB, "BCryptCloseAlgorithmProvider");
+    PFN_BCryptGetProperty pGetProp = (PFN_BCryptGetProperty)GetProcAddress(hB, "BCryptGetProperty");
+    PFN_BCryptCreateHash pCreate = (PFN_BCryptCreateHash)GetProcAddress(hB, "BCryptCreateHash");
+    PFN_BCryptHashData pData = (PFN_BCryptHashData)GetProcAddress(hB, "BCryptHashData");
+    PFN_BCryptFinishHash pFinish = (PFN_BCryptFinishHash)GetProcAddress(hB, "BCryptFinishHash");
+    PFN_BCryptDestroyHash pDestroy = (PFN_BCryptDestroyHash)GetProcAddress(hB, "BCryptDestroyHash");
+    if (!pOpen || !pClose || !pGetProp || !pCreate || !pData || !pFinish || !pDestroy) {
+        FreeLibrary(hB);
+        fclose(f);
+        return false;
+    }
+
+    PVOID hAlg = NULL, hHash = NULL;
+    bool ok = false;
+    if (pOpen(&hAlg, walg, NULL, 0) == 0) {
+        ULONG obj_len = 0, hash_len = 0, res = 0;
+        if (pGetProp(hAlg, L"ObjectLength", (PUCHAR)&obj_len, sizeof(obj_len), &res, 0) == 0 &&
+            pGetProp(hAlg, L"HashDigestLength", (PUCHAR)&hash_len, sizeof(hash_len), &res, 0) == 0 &&
+            hash_len * 2 + 1 <= hex_cap) {
+            PUCHAR obj = (PUCHAR)malloc(obj_len);
+            PUCHAR digest = (PUCHAR)malloc(hash_len);
+            if (obj && digest && pCreate(hAlg, &hHash, obj, obj_len, NULL, 0, 0) == 0) {
+                unsigned char buf[8192];
+                size_t n;
+                bool read_ok = true;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                    if (pData(hHash, buf, (ULONG)n, 0) != 0) { read_ok = false; break; }
+                }
+                if (read_ok && !ferror(f) && pFinish(hHash, digest, hash_len, 0) == 0) {
+                    static const char hd[] = "0123456789abcdef";
+                    for (ULONG i = 0; i < hash_len; ++i) {
+                        hex_out[i * 2] = hd[(digest[i] >> 4) & 0xF];
+                        hex_out[i * 2 + 1] = hd[digest[i] & 0xF];
+                    }
+                    hex_out[hash_len * 2] = '\0';
+                    ok = true;
+                }
+                pDestroy(hHash);
+            }
+            free(obj);
+            free(digest);
+        }
+        pClose(hAlg, 0);
+    }
+    FreeLibrary(hB);
+    fclose(f);
+    return ok;
 }
 
 static bool EvaluateLexicalFunction(ExecutionContext *ctx, LexicalFunction function,
@@ -1463,6 +1730,303 @@ static bool EvaluateLexicalFunction(ExecutionContext *ctx, LexicalFunction funct
         }
         return true;
     }
+    if (function == LEXICAL_REPLACE && argument_count == 3) {
+        const char *str = values[0], *old_s = values[1], *new_s = values[2];
+        size_t olen = strlen(old_s), nlen = strlen(new_s), w = 0;
+        if (olen == 0) { CopyString(result, capacity, str); return true; }
+        const char *p = str;
+        while (*p) {
+            const char *hit = strstr(p, old_s);
+            if (!hit) {
+                size_t rem = strlen(p);
+                if (w + rem >= capacity) rem = capacity - w - 1;
+                memcpy(result + w, p, rem);
+                w += rem;
+                break;
+            }
+            size_t pref = (size_t)(hit - p);
+            if (w + pref >= capacity) pref = capacity - w - 1;
+            memcpy(result + w, p, pref);
+            w += pref;
+            size_t cp = nlen;
+            if (w + cp >= capacity) cp = capacity - w - 1;
+            memcpy(result + w, new_s, cp);
+            w += cp;
+            p = hit + olen;
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_TRIM && argument_count == 1) {
+        char str[WCL_MAX_INPUT];
+        CopyString(str, sizeof(str), values[0]);
+        char *s = str;
+        while (*s && isspace((unsigned char)*s)) s++;
+        size_t len = strlen(s);
+        while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+        CopyString(result, capacity, s);
+        return true;
+    }
+    if (function == LEXICAL_SPLIT_COUNT && argument_count == 2) {
+        const char *delim = values[0], *str = values[1];
+        size_t dlen = strlen(delim);
+        long long count = 0;
+        if (str[0] != '\0') {
+            count = 1;
+            if (dlen > 0) {
+                const char *p = str;
+                while ((p = strstr(p, delim)) != NULL) { count++; p += dlen; }
+            }
+        }
+        snprintf(result, capacity, "%lld", count);
+        return true;
+    }
+    if (function == LEXICAL_REGEX_MATCH && argument_count == 2) {
+        size_t ms = 0, ml = 0;
+        CopyString(result, capacity, LexRegexFind(values[0], 0, values[1], &ms, &ml) ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_REGEX_REPLACE && argument_count == 3) {
+        const char *str = values[0], *pat = values[1], *repl = values[2];
+        size_t slen = strlen(str), rlen = strlen(repl), off = 0, w = 0;
+        size_t ms = 0, ml = 0;
+        while (off <= slen && LexRegexFind(str, off, pat, &ms, &ml)) {
+            if (ms > off) {
+                size_t pref = ms - off;
+                if (w + pref >= capacity) pref = capacity - w - 1;
+                memcpy(result + w, str + off, pref);
+                w += pref;
+            }
+            size_t cp = rlen;
+            if (w + cp >= capacity) cp = capacity - w - 1;
+            memcpy(result + w, repl, cp);
+            w += cp;
+            if (ml == 0) {
+                if (ms < slen && w + 1 < capacity) result[w++] = str[ms];
+                off = ms + 1;
+            } else {
+                off = ms + ml;
+            }
+            if (w + 1 >= capacity) break;
+        }
+        if (off < slen && w + 1 < capacity) {
+            size_t rem = slen - off;
+            if (w + rem >= capacity) rem = capacity - w - 1;
+            memcpy(result + w, str + off, rem);
+            w += rem;
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_CSV && argument_count == 2) {
+        const char *line = values[0];
+        long long idx = 0;
+        if (!ParseLexicalInteger(values[1], &idx) || idx < 0) return false;
+        const char *p = line;
+        long long cur = 0;
+        result[0] = '\0';
+        for (;;) {
+            size_t w = 0;
+            bool quoted = (*p == '"');
+            if (quoted) p++;
+            while (*p) {
+                if (quoted) {
+                    if (*p == '"') {
+                        if (p[1] == '"') {
+                            if (cur == idx && w + 1 < capacity) result[w++] = '"';
+                            p += 2;
+                            continue;
+                        }
+                        p++;
+                        break;
+                    }
+                } else if (*p == ',') {
+                    break;
+                }
+                if (cur == idx && w + 1 < capacity) result[w++] = *p;
+                p++;
+            }
+            if (cur == idx) { result[w] = '\0'; return true; }
+            while (*p && *p != ',') p++;
+            if (*p != ',') { result[0] = '\0'; return true; }
+            p++;
+            cur++;
+        }
+    }
+    if (function == LEXICAL_HASH && (argument_count == 1 || argument_count == 2)) {
+        char path[MAX_PATH];
+        const char *alg = (argument_count == 2) ? values[1] : "SHA256";
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) return false;
+        if (!LexHashFile(path, alg, result, capacity)) { result[0] = '\0'; }
+        return true;
+    }
+    if (function == LEXICAL_READ_LINE && argument_count == 2) {
+        char path[MAX_PATH];
+        long long target_line = 0;
+        if (!ParseLexicalInteger(values[1], &target_line) || target_line < 1) return false;
+        result[0] = '\0';
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) return true;
+        FILE *f = NULL;
+        if (fopen_s(&f, path, "r") == 0 && f) {
+            char buf[WCL_MAX_INPUT];
+            long long ln = 0;
+            while (fgets(buf, sizeof(buf), f)) {
+                ln++;
+                if (ln == target_line) {
+                    size_t len = strlen(buf);
+                    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+                    CopyString(result, capacity, buf);
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        return true;
+    }
+    if (function == LEXICAL_LINE_COUNT && argument_count == 1) {
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) {
+            CopyString(result, capacity, "0");
+            return true;
+        }
+        FILE *f = NULL;
+        long long lines = 0;
+        if (fopen_s(&f, path, "rb") == 0 && f) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (buf[i] == '\n') lines++;
+                }
+            }
+            fclose(f);
+        }
+        snprintf(result, capacity, "%lld", lines);
+        return true;
+    }
+    if (function == LEXICAL_REALPATH && argument_count == 1) {
+        char resolved[MAX_PATH], full[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, values[0], true, resolved, sizeof(resolved))) {
+            CopyString(resolved, sizeof(resolved), values[0]);
+        }
+        if (GetFullPathNameA(resolved, (DWORD)sizeof(full), full, NULL) > 0) {
+            CopyString(result, capacity, full);
+        } else {
+            CopyString(result, capacity, resolved);
+        }
+        return true;
+    }
+    if (function == LEXICAL_FILE_SIZE && argument_count == 1) {
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) {
+            CopyString(result, capacity, "0");
+            return true;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+            ULONGLONG sz = (((ULONGLONG)fad.nFileSizeHigh) << 32) | (ULONGLONG)fad.nFileSizeLow;
+            snprintf(result, capacity, "%llu", (unsigned long long)sz);
+        } else {
+            CopyString(result, capacity, "-1");
+        }
+        return true;
+    }
+    if (function == LEXICAL_TEMP && argument_count == 0) {
+        char tp[MAX_PATH] = "";
+        GetTempPathA((DWORD)sizeof(tp), tp);
+        CopyString(result, capacity, tp);
+        return true;
+    }
+    if (function == LEXICAL_BASE64 && (argument_count == 1 || argument_count == 2)) {
+        const char *str = values[0];
+        const char *mode = (argument_count == 2) ? values[1] : "ENCODE";
+        if (_stricmp(mode, "DECODE") == 0) {
+            if (!LexBase64Decode(str, result, capacity)) { result[0] = '\0'; }
+        } else {
+            if (!LexBase64Encode((const unsigned char*)str, strlen(str), result, capacity)) { result[0] = '\0'; }
+        }
+        return true;
+    }
+    if (function == LEXICAL_URLENCODE && argument_count == 1) {
+        static const char hex[] = "0123456789ABCDEF";
+        size_t w = 0;
+        for (const unsigned char *p = (const unsigned char*)values[0]; *p; ++p) {
+            unsigned char c = *p;
+            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                if (w + 1 >= capacity) break;
+                result[w++] = (char)c;
+            } else {
+                if (w + 3 >= capacity) break;
+                result[w++] = '%';
+                result[w++] = hex[(c >> 4) & 0xF];
+                result[w++] = hex[c & 0xF];
+            }
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_RANDOM && (argument_count == 0 || argument_count == 2)) {
+        long long lo = 0, hi = 32767;
+        if (argument_count == 2) {
+            if (!ParseLexicalInteger(values[0], &lo) || !ParseLexicalInteger(values[1], &hi)) return false;
+            if (hi < lo) { long long t = lo; lo = hi; hi = t; }
+        }
+        unsigned long long rnd = 0;
+        bool got = false;
+        HMODULE hB = LoadLibraryA("bcrypt.dll");
+        if (hB) {
+            PFN_BCryptGenRandom pGen = (PFN_BCryptGenRandom)GetProcAddress(hB, "BCryptGenRandom");
+            if (pGen && pGen(NULL, (PUCHAR)&rnd, sizeof(rnd), 2 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
+                got = true;
+            }
+            FreeLibrary(hB);
+        }
+        if (!got) rnd = (unsigned long long)rand();
+        unsigned long long span = (unsigned long long)(hi - lo) + 1ULL;
+        long long val = (span == 0) ? lo : lo + (long long)(rnd % span);
+        snprintf(result, capacity, "%lld", val);
+        return true;
+    }
+    if (function == LEXICAL_GETENV && argument_count == 1) {
+        DWORD n = GetEnvironmentVariableA(values[0], result, (DWORD)capacity);
+        if (n == 0 || n >= capacity) result[0] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_HOSTNAME && argument_count == 0) {
+        DWORD sz = (DWORD)capacity;
+        if (!GetComputerNameExA(ComputerNameDnsHostname, result, &sz)) {
+            sz = (DWORD)capacity;
+            if (!GetComputerNameA(result, &sz)) result[0] = '\0';
+        }
+        return true;
+    }
+    if (function == LEXICAL_RESOLVE && argument_count == 1) {
+        result[0] = '\0';
+        WSADATA wsa;
+        bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(values[0], NULL, &hints, &res) == 0 && res) {
+            char ip[64] = "";
+            if (res->ai_family == AF_INET) {
+                struct sockaddr_in *sa = (struct sockaddr_in*)res->ai_addr;
+                inet_ntop(AF_INET, &sa->sin_addr, ip, (socklen_t)sizeof(ip));
+            } else if (res->ai_family == AF_INET6) {
+                struct sockaddr_in6 *sa6 = (struct sockaddr_in6*)res->ai_addr;
+                inet_ntop(AF_INET6, &sa6->sin6_addr, ip, (socklen_t)sizeof(ip));
+            }
+            CopyString(result, capacity, ip);
+            freeaddrinfo(res);
+        }
+        if (wsa_ok) WSACleanup();
+        return true;
+    }
+    if (function == LEXICAL_TIMESTAMP && argument_count == 0) {
+        snprintf(result, capacity, "%lld", (long long)time(NULL));
+        return true;
+    }
     return false;
 }
 
@@ -1523,6 +2087,25 @@ bool ExpandSymbolsInternal(ExecutionContext *ctx, const char *source, char *dest
             else if (_stricmp(name, "PID") == 0) function = LEXICAL_PID;
             else if (_stricmp(name, "DELTA_TIME") == 0) function = LEXICAL_DELTA_TIME;
             else if (_stricmp(name, "CLIPBOARD") == 0) function = LEXICAL_CLIPBOARD;
+            else if (_stricmp(name, "REPLACE") == 0) function = LEXICAL_REPLACE;
+            else if (_stricmp(name, "TRIM") == 0) function = LEXICAL_TRIM;
+            else if (_stricmp(name, "SPLIT_COUNT") == 0) function = LEXICAL_SPLIT_COUNT;
+            else if (_stricmp(name, "REGEX_MATCH") == 0) function = LEXICAL_REGEX_MATCH;
+            else if (_stricmp(name, "REGEX_REPLACE") == 0) function = LEXICAL_REGEX_REPLACE;
+            else if (_stricmp(name, "CSV") == 0) function = LEXICAL_CSV;
+            else if (_stricmp(name, "HASH") == 0) function = LEXICAL_HASH;
+            else if (_stricmp(name, "READ_LINE") == 0) function = LEXICAL_READ_LINE;
+            else if (_stricmp(name, "LINE_COUNT") == 0) function = LEXICAL_LINE_COUNT;
+            else if (_stricmp(name, "REALPATH") == 0 || _stricmp(name, "ABSOLUTE") == 0) function = LEXICAL_REALPATH;
+            else if (_stricmp(name, "FILE_SIZE") == 0) function = LEXICAL_FILE_SIZE;
+            else if (_stricmp(name, "TEMP") == 0) function = LEXICAL_TEMP;
+            else if (_stricmp(name, "BASE64") == 0) function = LEXICAL_BASE64;
+            else if (_stricmp(name, "URLENCODE") == 0) function = LEXICAL_URLENCODE;
+            else if (_stricmp(name, "RANDOM") == 0) function = LEXICAL_RANDOM;
+            else if (_stricmp(name, "GETENV") == 0) function = LEXICAL_GETENV;
+            else if (_stricmp(name, "HOSTNAME") == 0) function = LEXICAL_HOSTNAME;
+            else if (_stricmp(name, "RESOLVE") == 0) function = LEXICAL_RESOLVE;
+            else if (_stricmp(name, "TIMESTAMP") == 0) function = LEXICAL_TIMESTAMP;
             else recognized = false;
 
             if (recognized) {

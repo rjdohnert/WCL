@@ -1239,66 +1239,362 @@ typedef struct SearchCommand {
     struct ICommand base;
 } SearchCommand;
 
-int SearchFileContents(ExecutionContext *ctx, const char *file_path, const char *pattern,
-    FILE *output, bool exact, bool show_numbers, bool show_heading, unsigned long *skip_matches,
-    unsigned long limit_matches, unsigned long *displayed, int *total_matches) {
+typedef struct SearchOptions {
+    bool exact;
+    bool regex;
+    bool invert;
+    bool show_numbers;
+    bool show_heading;
+    bool count_only;
+    bool files_only;
+    bool only_match;
+    bool recursive;
+    bool multi_file;
+    bool show_summary;
+    unsigned long before_ctx;
+    unsigned long after_ctx;
+    unsigned long skip_matches;
+    unsigned long limit_matches;
+    unsigned long displayed;
+    int total_matches;
+} SearchOptions;
+
+static char SearchFoldChar(char c, bool exact) {
+    return exact ? c : (char)tolower((unsigned char)c);
+}
+
+static bool SearchCharEquals(char a, char b, bool exact) {
+    return SearchFoldChar(a, exact) == SearchFoldChar(b, exact);
+}
+
+static bool SearchIsWordChar(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+/* Match a single regex atom at *pp against character ch. Returns advance in pattern (0 = no match). */
+static size_t SearchAtomLen(const char *p) {
+    if (!*p) return 0;
+    if (*p == '\\' && p[1]) return 2;
+    if (*p == '[') {
+        size_t i = 1;
+        if (p[i] == '^') i++;
+        if (p[i] == ']') i++;
+        while (p[i] && p[i] != ']') {
+            if (p[i] == '\\' && p[i + 1]) i += 2;
+            else i++;
+        }
+        return (p[i] == ']') ? i + 1 : 1;
+    }
+    return 1;
+}
+
+static bool SearchMatchAtom(const char *atom, size_t alen, char ch, bool exact) {
+    unsigned char uc = (unsigned char)ch;
+    if (uc == '\0' || ch == '\n' || ch == '\r') return false;
+    if (alen == 1 && atom[0] == '.') return true;
+    if (alen == 2 && atom[0] == '\\') {
+        switch (atom[1]) {
+            case 'd': return isdigit(uc) != 0;
+            case 'D': return isdigit(uc) == 0;
+            case 'w': return SearchIsWordChar(uc);
+            case 'W': return !SearchIsWordChar(uc);
+            case 's': return isspace(uc) != 0;
+            case 'S': return isspace(uc) == 0;
+            default:  return SearchCharEquals(atom[1], ch, exact);
+        }
+    }
+    if (alen >= 2 && atom[0] == '[' && atom[alen - 1] == ']') {
+        bool neg = false;
+        size_t i = 1;
+        if (i < alen - 1 && atom[i] == '^') { neg = true; i++; }
+        bool found = false;
+        while (i < alen - 1) {
+            char c1 = atom[i++];
+            if (c1 == '\\' && i < alen - 1) c1 = atom[i++];
+            if (i + 1 < alen - 1 && atom[i] == '-') {
+                i++;
+                char c2 = atom[i++];
+                if (c2 == '\\' && i < alen - 1) c2 = atom[i++];
+                char fc = SearchFoldChar(ch, exact);
+                char f1 = SearchFoldChar(c1, exact);
+                char f2 = SearchFoldChar(c2, exact);
+                if (fc >= f1 && fc <= f2) found = true;
+            } else if (SearchCharEquals(c1, ch, exact)) {
+                found = true;
+            }
+        }
+        return neg ? !found : found;
+    }
+    return SearchCharEquals(atom[0], ch, exact);
+}
+
+static bool SearchRegexHere(const char *pat, const char *text, bool exact, const char **end_out) {
+    while (*pat) {
+        if (*pat == '$' && pat[1] == '\0') {
+            if (*text == '\0' || *text == '\r' || *text == '\n') {
+                if (end_out) *end_out = text;
+                return true;
+            }
+            return false;
+        }
+        size_t alen = SearchAtomLen(pat);
+        if (alen == 0) return false;
+        char quant = pat[alen];
+        if (quant == '*' || quant == '+' || quant == '?') {
+            const char *rest = pat + alen + 1;
+            if (quant == '?') {
+                if (SearchMatchAtom(pat, alen, *text, exact) &&
+                    SearchRegexHere(rest, text + 1, exact, end_out)) return true;
+                return SearchRegexHere(rest, text, exact, end_out);
+            }
+            size_t min_reps = (quant == '+') ? 1 : 0;
+            size_t count = 0;
+            while (SearchMatchAtom(pat, alen, text[count], exact)) count++;
+            while (count >= min_reps) {
+                if (SearchRegexHere(rest, text + count, exact, end_out)) return true;
+                if (count == 0) break;
+                count--;
+            }
+            return false;
+        }
+        if (!SearchMatchAtom(pat, alen, *text, exact)) return false;
+        pat += alen;
+        text++;
+    }
+    if (end_out) *end_out = text;
+    return true;
+}
+
+static bool SearchFindMatch(const char *line, size_t start_offset, const char *pattern,
+    bool exact, bool is_regex, size_t *match_start, size_t *match_len) {
+    size_t line_len = strlen(line);
+    /* Strip trailing newline from matching range */
+    while (line_len > 0 && (line[line_len - 1] == '\n' || line[line_len - 1] == '\r')) line_len--;
+    if (start_offset > line_len) return false;
+
+    if (!is_regex) {
+        size_t plen = strlen(pattern);
+        if (plen == 0) {
+            *match_start = start_offset;
+            *match_len = 0;
+            return true;
+        }
+        if (plen > line_len - start_offset) return false;
+        for (size_t i = start_offset; i + plen <= line_len; ++i) {
+            bool ok = true;
+            if (exact) {
+                ok = (memcmp(line + i, pattern, plen) == 0);
+            } else {
+                ok = (_strnicmp(line + i, pattern, plen) == 0);
+            }
+            if (ok) {
+                *match_start = i;
+                *match_len = plen;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (pattern[0] == '^') {
+        if (start_offset != 0) return false;
+        const char *end = NULL;
+        if (SearchRegexHere(pattern + 1, line, exact, &end)) {
+            *match_start = 0;
+            *match_len = (size_t)(end - line);
+            return true;
+        }
+        return false;
+    }
+
+    for (size_t i = start_offset; i <= line_len; ++i) {
+        const char *end = NULL;
+        if (SearchRegexHere(pattern, line + i, exact, &end)) {
+            *match_start = i;
+            *match_len = (size_t)(end - (line + i));
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *SearchReadLineDynamic(FILE *file, char **buf, size_t *cap) {
+    if (!*buf || *cap == 0) {
+        *cap = 4096;
+        *buf = (char*)malloc(*cap);
+        if (!*buf) return NULL;
+    }
+    size_t len = 0;
+    for (;;) {
+        if (len + 1 >= *cap) {
+            size_t ncap = *cap * 2;
+            char *nb = (char*)realloc(*buf, ncap);
+            if (!nb) return NULL;
+            *buf = nb;
+            *cap = ncap;
+        }
+        if (!fgets(*buf + len, (int)(*cap - len), file)) {
+            if (len == 0) return NULL;
+            (*buf)[len] = '\0';
+            return *buf;
+        }
+        size_t chunk = strlen(*buf + len);
+        len += chunk;
+        if (len > 0 && (*buf)[len - 1] == '\n') return *buf;
+        if (feof(file)) return *buf;
+    }
+}
+
+static int SearchPrintLine(FILE *output, const char *line, int line_number,
+    bool show_numbers, char sep) {
+    if (!output) return 0;
+    int rc = show_numbers ? fprintf(output, "%5d%c %s", line_number, sep, line) : fputs(line, output);
+    if (rc < 0) return -1;
+    size_t len = strlen(line);
+    if (len == 0 || line[len - 1] != '\n') {
+        if (fputc('\n', output) == EOF) return -1;
+    }
+    return 0;
+}
+
+static int SearchFileContentsEx(ExecutionContext *ctx, const char *file_path, const char *pattern,
+    FILE *output, SearchOptions *opts) {
     FILE *file = NULL;
     bool is_stdin = (_stricmp(file_path, "SYS$INPUT") == 0 || strcmp(file_path, "-") == 0);
     if (is_stdin) {
         file = stdin;
-    } else if (fopen_s(&file, file_path, "r") != 0) {
+    } else if (fopen_s(&file, file_path, "r") != 0 || !file) {
         ctx->PrintStatus(ctx, 'E', "FILENOTFND", "Specified search source not found");
         return 1;
     }
 
-    char line[1024];
+    char *line = NULL;
+    size_t line_cap = 0;
     int line_number = 0;
-    if (show_heading && output &&
-        fprintf(output, "\n******************************\n%s\n\n", file_path) < 0) {
-        if (!is_stdin) fclose(file);
-        else clearerr(stdin);
-        ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Unable to write search heading");
-        return 1;
+    int file_matches = 0;
+    bool heading_printed = false;
+    unsigned long after_remaining = 0;
+    int last_printed_line = 0;
+
+    typedef struct CtxEntry { char *text; int num; } CtxEntry;
+    CtxEntry *ring = NULL;
+    size_t ring_cap = opts->before_ctx;
+    size_t ring_pos = 0;
+    size_t ring_count = 0;
+    if (ring_cap > 0 && !opts->count_only && !opts->files_only && !opts->only_match) {
+        ring = (CtxEntry*)calloc(ring_cap, sizeof(CtxEntry));
     }
-    while (fgets(line, sizeof(line), file)) {
+
+    bool write_failed = false;
+    while (SearchReadLineDynamic(file, &line, &line_cap)) {
         line_number++;
-        bool matches = false;
-        if (exact) {
-            matches = strstr(line, pattern) != NULL;
-        } else {
-            size_t pattern_length = strlen(pattern);
-            for (const char *candidate = line; *candidate; ++candidate) {
-                if (_strnicmp(candidate, pattern, pattern_length) == 0) {
-                    matches = true;
-                    break;
-                }
+        size_t mstart = 0, mlen = 0;
+        bool matched = SearchFindMatch(line, 0, pattern, opts->exact, opts->regex, &mstart, &mlen);
+        if (opts->invert) matched = !matched;
+
+        if (matched) {
+            opts->total_matches++;
+            file_matches++;
+
+            if (opts->files_only) {
+                if (output && fprintf(output, "%s\n", file_path) < 0) write_failed = true;
+                break;
             }
-        }
-        if (matches) {
-            ++*total_matches;
-            if (*skip_matches) {
-                --*skip_matches;
+            if (opts->count_only) {
                 continue;
             }
-            if (!limit_matches || *displayed < limit_matches) {
-                if (output) {
-                    int write_result = show_numbers ?
-                        fprintf(output, "%5d  %s", line_number, line) :
-                        fputs(line, output);
-                    if (write_result < 0) {
-                        if (!is_stdin) fclose(file);
-                        else clearerr(stdin);
-                        ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Unable to write search result");
-                        return 1;
+            if (opts->skip_matches > 0) {
+                opts->skip_matches--;
+                continue;
+            }
+            if (!opts->limit_matches || opts->displayed < opts->limit_matches) {
+                if (opts->show_heading && !heading_printed && output) {
+                    if (fprintf(output, "\n******************************\n%s\n\n", file_path) < 0) {
+                        write_failed = true;
+                        break;
                     }
+                    heading_printed = true;
                 }
-                ++*displayed;
+                if (opts->only_match && !opts->invert) {
+                    size_t off = 0;
+                    while (SearchFindMatch(line, off, pattern, opts->exact, opts->regex, &mstart, &mlen)) {
+                        if (output) {
+                            if (opts->show_numbers) {
+                                if (fprintf(output, "%5d  %.*s\n", line_number, (int)mlen, line + mstart) < 0) {
+                                    write_failed = true; break;
+                                }
+                            } else {
+                                if (fprintf(output, "%.*s\n", (int)mlen, line + mstart) < 0) {
+                                    write_failed = true; break;
+                                }
+                            }
+                        }
+                        if (mlen == 0) break;
+                        off = mstart + mlen;
+                    }
+                    if (write_failed) break;
+                } else {
+                    if (ring && ring_count > 0) {
+                        size_t start_idx = (ring_pos + ring_cap - ring_count) % ring_cap;
+                        for (size_t k = 0; k < ring_count; ++k) {
+                            size_t idx = (start_idx + k) % ring_cap;
+                            if (ring[idx].text && ring[idx].num > last_printed_line) {
+                                if (SearchPrintLine(output, ring[idx].text, ring[idx].num,
+                                        opts->show_numbers, '-') != 0) {
+                                    write_failed = true; break;
+                                }
+                                last_printed_line = ring[idx].num;
+                            }
+                        }
+                        ring_count = 0;
+                        if (write_failed) break;
+                    }
+                    if (SearchPrintLine(output, line, line_number, opts->show_numbers, ' ') != 0) {
+                        write_failed = true; break;
+                    }
+                    last_printed_line = line_number;
+                    after_remaining = opts->after_ctx;
+                }
+                opts->displayed++;
+            }
+        } else {
+            if (after_remaining > 0 && !opts->count_only && !opts->files_only && !opts->only_match) {
+                if (SearchPrintLine(output, line, line_number, opts->show_numbers, '-') != 0) {
+                    write_failed = true; break;
+                }
+                last_printed_line = line_number;
+                after_remaining--;
+            } else if (ring && ring_cap > 0) {
+                free(ring[ring_pos].text);
+                ring[ring_pos].text = _strdup(line);
+                ring[ring_pos].num = line_number;
+                ring_pos = (ring_pos + 1) % ring_cap;
+                if (ring_count < ring_cap) ring_count++;
             }
         }
     }
+
+    if (opts->count_only && output && !write_failed) {
+        if (opts->multi_file) {
+            if (fprintf(output, "%s:%d\n", file_path, file_matches) < 0) write_failed = true;
+        } else {
+            if (fprintf(output, "%d\n", file_matches) < 0) write_failed = true;
+        }
+    }
+
+    if (ring) {
+        for (size_t i = 0; i < ring_cap; ++i) free(ring[i].text);
+        free(ring);
+    }
+    free(line);
+
     bool read_error = ferror(file) != 0;
     if (!is_stdin && fclose(file) != 0) read_error = true;
     if (is_stdin) clearerr(stdin);
+    if (write_failed) {
+        ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Unable to write search result");
+        return 1;
+    }
     if (read_error) {
         ctx->PrintStatus(ctx, 'E', "READFAIL", "Error while reading search source");
         return 1;
@@ -1306,36 +1602,155 @@ int SearchFileContents(ExecutionContext *ctx, const char *file_path, const char 
     return 0;
 }
 
+static bool SearchWildcardMatch(const char *pattern, const char *text) {
+    while (*pattern && *text) {
+        if (*pattern == '*') {
+            pattern++;
+            if (!*pattern) return true;
+            while (*text) {
+                if (SearchWildcardMatch(pattern, text)) return true;
+                text++;
+            }
+            return SearchWildcardMatch(pattern, text);
+        }
+        if (*pattern == '?' || tolower((unsigned char)*pattern) == tolower((unsigned char)*text)) {
+            pattern++;
+            text++;
+        } else {
+            return false;
+        }
+    }
+    while (*pattern == '*') pattern++;
+    return (*pattern == '\0' && *text == '\0');
+}
+
+static int SearchRecursiveWalk(ExecutionContext *ctx, const char *dir, const char *file_pat,
+    const char *pattern, FILE *output, SearchOptions *opts, QualifierList *quals,
+    bool close_output, int *searched) {
+    char query[MAX_PATH];
+    snprintf(query, sizeof(query), "%s\\*", dir);
+    WIN32_FIND_DATAA data;
+    HANDLE h = FindFirstFileA(query, &data);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    int rc = 0;
+    do {
+        if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0) continue;
+        char full[MAX_PATH];
+        int n = snprintf(full, sizeof(full), "%s\\%s", dir, data.cFileName);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (SearchRecursiveWalk(ctx, full, file_pat, pattern, output, opts, quals, close_output, searched) != 0) {
+                rc = 1;
+            }
+        } else if (SearchWildcardMatch(file_pat, data.cFileName)) {
+            if (quals->HasQualifier(quals, "CONFIRM") && !close_output) {
+                int confirmed = ConfirmMutation(ctx, "Search", full);
+                if (confirmed < 0) { rc = 1; break; }
+                if (confirmed == 0) { (*searched)++; continue; }
+            }
+            if (SearchFileContentsEx(ctx, full, pattern, output, opts) != 0) rc = 1;
+            (*searched)++;
+        }
+    } while (FindNextFileA(h, &data));
+    FindClose(h);
+    return rc;
+}
+
+int SearchFileContents(ExecutionContext *ctx, const char *file_path, const char *pattern,
+    FILE *output, bool exact, bool show_numbers, bool show_heading, unsigned long *skip_matches,
+    unsigned long limit_matches, unsigned long *displayed, int *total_matches) {
+    SearchOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.exact = exact;
+    opts.show_numbers = show_numbers;
+    opts.show_heading = show_heading;
+    opts.skip_matches = skip_matches ? *skip_matches : 0;
+    opts.limit_matches = limit_matches;
+    opts.displayed = displayed ? *displayed : 0;
+    opts.total_matches = total_matches ? *total_matches : 0;
+    int rc = SearchFileContentsEx(ctx, file_path, pattern, output, &opts);
+    if (skip_matches) *skip_matches = opts.skip_matches;
+    if (displayed) *displayed = opts.displayed;
+    if (total_matches) *total_matches = opts.total_matches;
+    return rc;
+}
+
 int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
-    if (argc < 3) {
-        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SEARCH <file> <string>");
+    if (argc < 2) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SEARCH [file-spec] <string> [/REGEX] [/INVERT] [/COUNT] [/FILES] [/ONLY_MATCH] [/RECURSIVE]");
         return 1;
     }
 
     char filePath[MAX_PATH];
-    if (_stricmp(argv[1], "SYS$INPUT") == 0 || strcmp(argv[1], "-") == 0) {
+    const char *pattern = NULL;
+    bool is_stdin = false;
+    if (argc == 2) {
+        /* Pipe-friendly default: SEARCH <pattern> reads from SYS$INPUT */
         CopyString(filePath, sizeof(filePath), "SYS$INPUT");
-    } else if (!ResolveFileSpecification(ctx, argv[1], false, filePath, sizeof(filePath))) {
-        ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Expanded file specification exceeds the supported length");
-        return 1;
+        pattern = argv[1];
+        is_stdin = true;
+    } else {
+        if (_stricmp(argv[1], "SYS$INPUT") == 0 || strcmp(argv[1], "-") == 0) {
+            CopyString(filePath, sizeof(filePath), "SYS$INPUT");
+            is_stdin = true;
+        } else if (!ResolveFileSpecification(ctx, argv[1], false, filePath, sizeof(filePath))) {
+            ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Expanded file specification exceeds the supported length");
+            return 1;
+        }
+        pattern = argv[2];
     }
-    const char *pattern = argv[2];
 
-    bool exact = quals->HasQualifier(quals, "EXACT");
-    bool show_numbers = quals->HasQualifier(quals, "NUMBERS");
-    bool show_heading = !quals->HasQualifier(quals, "NOHEADING") &&
-        (quals->HasQualifier(quals, "HEADING") || HasFileWildcard(filePath));
+    SearchOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.exact = quals->HasQualifier(quals, "EXACT");
+    opts.regex = quals->HasQualifier(quals, "REGEX");
+    opts.invert = quals->HasQualifier(quals, "INVERT");
+    opts.show_numbers = quals->HasQualifier(quals, "NUMBERS");
+    opts.count_only = quals->HasQualifier(quals, "COUNT");
+    opts.files_only = quals->HasQualifier(quals, "FILES");
+    opts.only_match = quals->HasQualifier(quals, "ONLY_MATCH");
+    opts.recursive = quals->HasQualifier(quals, "RECURSIVE");
+    bool has_wildcard = !is_stdin && HasFileWildcard(filePath);
+    opts.multi_file = has_wildcard || opts.recursive;
+    opts.show_heading = !quals->HasQualifier(quals, "NOHEADING") &&
+        !opts.count_only && !opts.files_only && !opts.only_match &&
+        (quals->HasQualifier(quals, "HEADING") || has_wildcard || opts.recursive);
     bool suppress_output = quals->HasQualifier(quals, "NOOUTPUT");
-    unsigned long skip_matches = 0;
-    unsigned long limit_matches = 0;
+    bool explicit_nosummary = quals->HasQualifier(quals, "NOSUMMARY") || quals->HasQualifier(quals, "QUIET");
+    bool explicit_summary = quals->HasQualifier(quals, "SUMMARY");
+    opts.show_summary = explicit_summary ||
+        (!explicit_nosummary && !is_stdin && !opts.count_only && !opts.files_only && !opts.only_match);
+
     const Qualifier *output_qualifier = NULL;
     for (int i = 0; i < quals->count; ++i) {
-        if (MatchesPrefix(quals->items[i].name, "SKIP")) {
-            IsNumericVersion(quals->items[i].value, &skip_matches);
-        } else if (MatchesPrefix(quals->items[i].name, "LIMIT")) {
-            IsNumericVersion(quals->items[i].value, &limit_matches);
-        } else if (MatchesPrefix(quals->items[i].name, "OUTPUT")) {
+        const char *qname = quals->items[i].name;
+        const char *qval = quals->items[i].value;
+        if (MatchesPrefix(qname, "SKIP")) {
+            IsNumericVersion(qval, &opts.skip_matches);
+        } else if (MatchesPrefix(qname, "LIMIT")) {
+            IsNumericVersion(qval, &opts.limit_matches);
+        } else if (MatchesPrefix(qname, "BEFORE")) {
+            IsNumericVersion(qval, &opts.before_ctx);
+        } else if (MatchesPrefix(qname, "AFTER")) {
+            IsNumericVersion(qval, &opts.after_ctx);
+        } else if (MatchesPrefix(qname, "CONTEXT")) {
+            unsigned long ctx_n = 0;
+            IsNumericVersion(qval, &ctx_n);
+            opts.before_ctx = ctx_n;
+            opts.after_ctx = ctx_n;
+        } else if (MatchesPrefix(qname, "MATCH")) {
+            if (_stricmp(qval, "NOR") == 0 || _stricmp(qval, "NONE") == 0 ||
+                _stricmp(qval, "INVERT") == 0) {
+                opts.invert = true;
+            } else if (_stricmp(qval, "AND") == 0 || _stricmp(qval, "OR") == 0) {
+                opts.invert = false;
+            } else {
+                ctx->PrintStatus(ctx, 'E', "IVQUAL", "Invalid /MATCH value (use NOR, AND, or OR)");
+                return 1;
+            }
+        } else if (MatchesPrefix(qname, "OUTPUT")) {
             output_qualifier = &quals->items[i];
         }
     }
@@ -1343,7 +1758,7 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
     if (quals->HasQualifier(quals, "DRYRUN")) {
         if (output_qualifier && output_qualifier->has_value &&
             output_qualifier->value[0] && !suppress_output) {
-            if (HasFileWildcard(filePath)) {
+            if (has_wildcard) {
                 ctx->PrintStatus(ctx, 'E', "IVQUAL",
                     "SEARCH/OUTPUT with wildcard input is not supported by this Windows mapping");
                 return 1;
@@ -1376,17 +1791,21 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
     bool close_output = false;
     if (output_qualifier && output_qualifier->has_value &&
         output_qualifier->value[0] && !suppress_output) {
-        if (HasFileWildcard(filePath)) {
+        if (has_wildcard || opts.recursive) {
             ctx->PrintStatus(ctx, 'E', "IVQUAL",
-                "SEARCH/OUTPUT with wildcard input is not supported by this Windows mapping");
+                "SEARCH/OUTPUT with wildcard/recursive input is not supported by this Windows mapping");
             return 1;
-        } else {
+        }
+        char output_path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, output_qualifier->value, true,
+            output_path, sizeof(output_path))) {
+            ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "SEARCH output specification is too long");
+            return 1;
+        }
+        if (!is_stdin) {
             char input_full[MAX_PATH];
-            char output_path[MAX_PATH];
             char output_full[MAX_PATH];
             if (!GetFullPathNameA(filePath, sizeof(input_full), input_full, NULL) ||
-                !ResolveFileSpecification(ctx, output_qualifier->value, true,
-                    output_path, sizeof(output_path)) ||
                 !GetFullPathNameA(output_path, sizeof(output_full), output_full, NULL)) {
                 ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "SEARCH output specification is too long");
                 return 1;
@@ -1395,12 +1814,6 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
                 ctx->PrintStatus(ctx, 'E', "IVQUAL", "SEARCH/OUTPUT cannot overwrite its input file");
                 return 1;
             }
-        }
-        char output_path[MAX_PATH];
-        if (!ResolveFileSpecification(ctx, output_qualifier->value, true,
-            output_path, sizeof(output_path))) {
-            ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "SEARCH output specification is too long");
-            return 1;
         }
         if (quals->HasQualifier(quals, "CONFIRM")) {
             int confirmed = ConfirmMutation(ctx, "Search and write output", output_path);
@@ -1413,14 +1826,45 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
         close_output = true;
     }
 
-    int matches = 0;
-    unsigned long displayed = 0;
     bool failed = false;
-    if (HasFileWildcard(filePath)) {
+    if (opts.recursive && !is_stdin) {
+        char base_dir[MAX_PATH] = ".";
+        char file_pat[MAX_PATH] = "*";
+        DWORD attrs = GetFileAttributesA(filePath);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            CopyString(base_dir, sizeof(base_dir), filePath);
+        } else {
+            const char *slash = strrchr(filePath, '\\');
+            const char *fslash = strrchr(filePath, '/');
+            if (fslash && (!slash || fslash > slash)) slash = fslash;
+            if (slash) {
+                size_t dlen = (size_t)(slash - filePath);
+                if (dlen == 0) {
+                    CopyString(base_dir, sizeof(base_dir), "\\");
+                } else if (dlen < sizeof(base_dir)) {
+                    memcpy(base_dir, filePath, dlen);
+                    base_dir[dlen] = '\0';
+                }
+                CopyString(file_pat, sizeof(file_pat), slash + 1);
+            } else {
+                CopyString(file_pat, sizeof(file_pat), filePath);
+            }
+        }
+        int searched = 0;
+        if (SearchRecursiveWalk(ctx, base_dir, file_pat, pattern, output, &opts, quals, close_output, &searched) != 0) {
+            failed = true;
+        }
+        if (!searched) {
+            ctx->PrintStatus(ctx, 'W', "NOFILES", "No files matched the SEARCH specification");
+            if (close_output) fclose(output);
+            return 1;
+        }
+    } else if (has_wildcard) {
         WIN32_FIND_DATAA data;
         HANDLE search = FindFirstFileA(filePath, &data);
         if (search == INVALID_HANDLE_VALUE) {
             ctx->PrintStatus(ctx, 'E', "NOFILES", "No files matched the SEARCH specification");
+            if (close_output) fclose(output);
             return 1;
         }
         int searched = 0;
@@ -1443,8 +1887,7 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
                     continue;
                 }
             }
-            if (SearchFileContents(ctx, matched_path, pattern, output, exact, show_numbers,
-                    show_heading, &skip_matches, limit_matches, &displayed, &matches) != 0) {
+            if (SearchFileContentsEx(ctx, matched_path, pattern, output, &opts) != 0) {
                 failed = true;
             }
             ++searched;
@@ -1452,6 +1895,7 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
         FindClose(search);
         if (!searched) {
             ctx->PrintStatus(ctx, 'W', "NOFILES", "No files matched the SEARCH specification");
+            if (close_output) fclose(output);
             return 1;
         }
     } else {
@@ -1461,31 +1905,35 @@ int SearchCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
             if (confirmed < 0) failed = true;
             else if (confirmed == 0) should_search = false;
         }
-        if (should_search && SearchFileContents(ctx, filePath, pattern, output, exact,
-            show_numbers, show_heading, &skip_matches, limit_matches,
-            &displayed, &matches) != 0) {
+        if (should_search && SearchFileContentsEx(ctx, filePath, pattern, output, &opts) != 0) {
             failed = true;
         }
     }
     if (close_output && fclose(output) != 0) failed = true;
-    printf("\nFound %d matching record%s.\n\n", matches, matches == 1 ? "" : "s");
+    if (opts.show_summary) {
+        printf("\nFound %d matching record%s.\n\n", opts.total_matches, opts.total_matches == 1 ? "" : "s");
+    }
     return failed ? 1 : 0;
 }
 
 const char* SearchCmd_GetVerb(ICommand *self) { (void)self; return "SEARCH"; }
-const char* SearchCmd_GetSummary(ICommand *self) { (void)self; return "Scans records in files matching target string pattern."; }
+const char* SearchCmd_GetSummary(ICommand *self) { (void)self; return "Scans records in files or stdin matching a literal or regex pattern."; }
 const char* SearchCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "SEARCH file-spec string [/EXACT] [/NUMBERS] [/HEADING] [/SKIP=n] [/LIMIT=n] [/OUTPUT[=filespec]]\n"
-           "  Scans the latest version of an exact file name; wildcard specifications scan every matching file version.\n"
-           "  /EXACT matches case-sensitively; default /NOEXACT ignores case. /NUMBERS adds source line numbers;\n"
-           "  default /NONUMBERS omits them. Headings are shown by default for wildcard input; /NOHEADING suppresses,\n"
-           "  and /HEADING forces them. /SKIP=n skips that many matching records; /LIMIT=n caps displayed matches.\n"
-           "  /OUTPUT=filespec writes results from one exact input file to a Windows file; wildcard output is not mapped.\n"
-           "  /NOOUTPUT suppresses matched records.\n"
-           "  /CONFIRM prompts before a requested output-file write; WCL /DRYRUN previews without reading or writing.\n"
-           "  WCL-specific /SKIP and /LIMIT are bounded record controls. VMS RMS/indexed-file, date-selection, and paging\n"
-           "  qualifiers without a direct Windows equivalent are rejected.";
+    return "SEARCH [file-spec] pattern [/EXACT] [/REGEX] [/INVERT | /MATCH=NOR] [/NUMBERS] [/HEADING]\n"
+           "       [/BEFORE=n] [/AFTER=n] [/CONTEXT=n] [/COUNT] [/FILES] [/ONLY_MATCH] [/RECURSIVE]\n"
+           "       [/SKIP=n] [/LIMIT=n] [/OUTPUT[=filespec]] [/SUMMARY|/NOSUMMARY] [/QUIET]\n"
+           "  Omitting file-spec (SEARCH pattern) reads from SYS$INPUT/piped stdin without a summary footer.\n"
+           "  /EXACT matches case-sensitively; default /NOEXACT ignores case.\n"
+           "  /REGEX enables regex matching (., ^, $, *, +, ?, [...], [^...], \\d, \\w, \\s).\n"
+           "  /INVERT or /MATCH=NOR prints non-matching lines.\n"
+           "  /BEFORE=n, /AFTER=n, /CONTEXT=n display surrounding context lines.\n"
+           "  /COUNT prints match counts; /FILES prints only matching file names; /ONLY_MATCH prints matched text.\n"
+           "  /RECURSIVE walks subdirectories matching the file pattern.\n"
+           "  /NUMBERS adds source line numbers; /HEADING forces or /NOHEADING suppresses file headings.\n"
+           "  /SKIP=n skips matching records; /LIMIT=n caps displayed matches; /NOSUMMARY or /QUIET hides the footer.\n"
+           "  /OUTPUT=filespec writes results from one exact input file; /NOOUTPUT suppresses matched records.\n"
+           "  /CONFIRM prompts before writes; /DRYRUN previews without reading or writing.";
 }
 
 static const ICommandVTable SearchCmd_VTable = {
@@ -1495,6 +1943,268 @@ static const ICommandVTable SearchCmd_VTable = {
     SearchCmd_GetSummary,
     SearchCmd_GetHelp
 };
+
+static const char* GrepCmd_GetVerb(ICommand *self) { (void)self; return "GREP"; }
+static const char* GrepCmd_GetSummary(ICommand *self) { (void)self; return "Alias for SEARCH (scans files or stdin with literal or regex patterns)."; }
+static const ICommandVTable GrepCmd_VTable = {
+    { NULL, NULL },
+    SearchCmd_Execute,
+    GrepCmd_GetVerb,
+    GrepCmd_GetSummary,
+    SearchCmd_GetHelp
+};
+
+/* ----------------------------------------------------------------------------
+ * Built-in Commands: SED & AWK (lightweight pipe aliases reusing SEARCH engine)
+ * ---------------------------------------------------------------------------- */
+typedef struct SedCommand { struct ICommand base; } SedCommand;
+typedef struct AwkCommand { struct ICommand base; } AwkCommand;
+
+static int SedCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc < 2) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SED \"s/pattern/replacement/[g][i]\" [file]  (or: SED old new [file])");
+        return 1;
+    }
+    char pat[WCL_MAX_INPUT] = "";
+    char repl[WCL_MAX_INPUT] = "";
+    bool global = false;
+    bool exact = true;
+    bool is_regex = true;
+    const char *file_arg = NULL;
+
+    const char *expr = argv[1];
+    if ((expr[0] == 's' || expr[0] == 'S') && expr[1] && !isalnum((unsigned char)expr[1])) {
+        char delim = expr[1];
+        const char *p = expr + 2;
+        size_t pi = 0;
+        while (*p && *p != delim && pi + 1 < sizeof(pat)) {
+            if (*p == '\\' && p[1] == delim) { pat[pi++] = delim; p += 2; continue; }
+            pat[pi++] = *p++;
+        }
+        pat[pi] = '\0';
+        if (*p != delim) {
+            ctx->PrintStatus(ctx, 'E', "SYNTAX", "Invalid SED substitution syntax (expected s/pat/repl/[gi])");
+            return 1;
+        }
+        p++;
+        size_t ri = 0;
+        while (*p && *p != delim && ri + 1 < sizeof(repl)) {
+            if (*p == '\\' && p[1] == delim) { repl[ri++] = delim; p += 2; continue; }
+            repl[ri++] = *p++;
+        }
+        repl[ri] = '\0';
+        if (*p == delim) {
+            p++;
+            while (*p) {
+                if (*p == 'g' || *p == 'G') global = true;
+                else if (*p == 'i' || *p == 'I') exact = false;
+                p++;
+            }
+        }
+        if (argc >= 3) file_arg = argv[2];
+    } else if (argc >= 3) {
+        CopyString(pat, sizeof(pat), argv[1]);
+        CopyString(repl, sizeof(repl), argv[2]);
+        global = true;
+        is_regex = quals && quals->HasQualifier(quals, "REGEX");
+        exact = !(quals && !quals->HasQualifier(quals, "EXACT"));
+        if (argc >= 4) file_arg = argv[3];
+    } else {
+        ctx->PrintStatus(ctx, 'E', "SYNTAX", "Usage: SED \"s/pattern/replacement/[g][i]\" [file]  (or: SED old new [file])");
+        return 1;
+    }
+
+    FILE *f = stdin;
+    bool is_stdin = (!file_arg || _stricmp(file_arg, "SYS$INPUT") == 0 || strcmp(file_arg, "-") == 0);
+    if (!is_stdin) {
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, file_arg, false, path, sizeof(path)) ||
+            fopen_s(&f, path, "r") != 0 || !f) {
+            ctx->PrintStatus(ctx, 'E', "FILENOTFND", "Specified SED input file not found");
+            return 1;
+        }
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    while (SearchReadLineDynamic(f, &line, &cap)) {
+        size_t len = strlen(line);
+        bool had_nl = (len > 0 && line[len - 1] == '\n');
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+
+        size_t off = 0, ms = 0, ml = 0;
+        bool replaced_any = false;
+        while (off <= len && SearchFindMatch(line, off, pat, exact, is_regex, &ms, &ml)) {
+            if (ms > off) fwrite(line + off, 1, ms - off, stdout);
+            fputs(repl, stdout);
+            replaced_any = true;
+            if (ml == 0) {
+                if (ms < len) fputc(line[ms], stdout);
+                off = ms + 1;
+            } else {
+                off = ms + ml;
+            }
+            if (!global) break;
+        }
+        if (off < len) fputs(line + off, stdout);
+        else if (!replaced_any) fputs(line, stdout);
+        if (had_nl) fputc('\n', stdout);
+    }
+    free(line);
+    if (!is_stdin) fclose(f);
+    else clearerr(stdin);
+    return 0;
+}
+
+static const char* SedCmd_GetVerb(ICommand *self) { (void)self; return "SED"; }
+static const char* SedCmd_GetSummary(ICommand *self) { (void)self; return "Stream substitution alias reusing WCL regex/replace engine."; }
+static const char* SedCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "SED \"s/pattern/replacement/[g][i]\" [file]\n"
+           "SED old new [file]\n"
+           "  Reads from [file] or piped stdin and substitutes matches (uses F$REPLACE / SEARCH regex engine).";
+}
+static const ICommandVTable SedCmd_VTable = { { NULL, NULL }, SedCmd_Execute, SedCmd_GetVerb, SedCmd_GetSummary, SedCmd_GetHelp };
+
+static int AwkCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc < 2) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: AWK \"[print] $1 [$2 ...]\" [file] [/DELIM=c]");
+        return 1;
+    }
+    const char *prog = argv[1];
+    const char *file_arg = (argc >= 3) ? argv[2] : NULL;
+    char delim = 0; /* 0 = whitespace */
+    if (quals) {
+        const char *dv = GetQualifierValueByPrefix(quals, "DELIM");
+        if (dv && dv[0]) delim = dv[0];
+    }
+
+    /* Strip optional outer { ... } and leading 'print ' */
+    const char *p = prog;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char filter_pat[256] = "";
+    if (*p == '/') {
+        p++;
+        size_t fi = 0;
+        while (*p && *p != '/' && fi + 1 < sizeof(filter_pat)) filter_pat[fi++] = *p++;
+        filter_pat[fi] = '\0';
+        if (*p == '/') p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (*p == '{') p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (_strnicmp(p, "print", 5) == 0 && (isspace((unsigned char)p[5]) || p[5] == '\0' || p[5] == '}')) {
+        p += 5;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+
+    FILE *f = stdin;
+    bool is_stdin = (!file_arg || _stricmp(file_arg, "SYS$INPUT") == 0 || strcmp(file_arg, "-") == 0);
+    if (!is_stdin) {
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, file_arg, false, path, sizeof(path)) ||
+            fopen_s(&f, path, "r") != 0 || !f) {
+            ctx->PrintStatus(ctx, 'E', "FILENOTFND", "Specified AWK input file not found");
+            return 1;
+        }
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    long nr = 0;
+    while (SearchReadLineDynamic(f, &line, &cap)) {
+        nr++;
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+
+        if (filter_pat[0]) {
+            size_t ms = 0, ml = 0;
+            if (!SearchFindMatch(line, 0, filter_pat, false, true, &ms, &ml)) continue;
+        }
+
+        /* Split line into fields */
+        char *work = _strdup(line);
+        if (!work) break;
+        const char *fields[128];
+        int nf = 0;
+        char *wp = work;
+        if (delim == 0) {
+            while (*wp && nf < 128) {
+                while (*wp && isspace((unsigned char)*wp)) wp++;
+                if (!*wp) break;
+                fields[nf++] = wp;
+                while (*wp && !isspace((unsigned char)*wp)) wp++;
+                if (*wp) *wp++ = '\0';
+            }
+        } else {
+            fields[nf++] = wp;
+            while (*wp && nf < 128) {
+                if (*wp == delim) {
+                    *wp++ = '\0';
+                    fields[nf++] = wp;
+                } else {
+                    wp++;
+                }
+            }
+        }
+
+        /* Evaluate print spec */
+        const char *spec = p;
+        bool printed = false;
+        while (*spec && *spec != '}') {
+            if (isspace((unsigned char)*spec) || *spec == ',') {
+                spec++;
+                continue;
+            }
+            if (printed) fputc(' ', stdout);
+            if (*spec == '$') {
+                spec++;
+                int idx = atoi(spec);
+                while (isdigit((unsigned char)*spec)) spec++;
+                if (idx == 0) fputs(line, stdout);
+                else if (idx >= 1 && idx <= nf) fputs(fields[idx - 1], stdout);
+                printed = true;
+            } else if (_strnicmp(spec, "NR", 2) == 0 && !isalnum((unsigned char)spec[2])) {
+                printf("%ld", nr);
+                spec += 2;
+                printed = true;
+            } else if (_strnicmp(spec, "NF", 2) == 0 && !isalnum((unsigned char)spec[2])) {
+                printf("%d", nf);
+                spec += 2;
+                printed = true;
+            } else if (*spec == '"') {
+                spec++;
+                while (*spec && *spec != '"') fputc(*spec++, stdout);
+                if (*spec == '"') spec++;
+                printed = true;
+            } else {
+                while (*spec && !isspace((unsigned char)*spec) && *spec != ',' && *spec != '}') {
+                    fputc(*spec++, stdout);
+                }
+                printed = true;
+            }
+        }
+        if (!printed) fputs(line, stdout);
+        fputc('\n', stdout);
+        free(work);
+    }
+    free(line);
+    if (!is_stdin) fclose(f);
+    else clearerr(stdin);
+    return 0;
+}
+
+static const char* AwkCmd_GetVerb(ICommand *self) { (void)self; return "AWK"; }
+static const char* AwkCmd_GetSummary(ICommand *self) { (void)self; return "Field-splitting text filter alias reusing WCL stream engine."; }
+static const char* AwkCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "AWK \"[/regex/] {print $1, $2 ...}\" [file] [/DELIM=c]\n"
+           "  Prints selected fields ($0..$N, NR, NF) from [file] or piped stdin.\n"
+           "  Examples:  dir | awk \"$1 $3\"   |   type data.csv | awk \"{print $1, $2}\" /DELIM=,";
+}
+static const ICommandVTable AwkCmd_VTable = { { NULL, NULL }, AwkCmd_Execute, AwkCmd_GetVerb, AwkCmd_GetSummary, AwkCmd_GetHelp };
 
 /* ----------------------------------------------------------------------------
  * Built-in Command: PRINT
@@ -1648,6 +2358,9 @@ void RegisterFileOperationCommands(CommandRegistry *registry) {
     static RenameCommand rename_command = { { &RenameCmd_VTable, 1 } };
     static CreateCommand create = { { &CreateCmd_VTable, 1 } };
     static SearchCommand search = { { &SearchCmd_VTable, 1 } };
+    static SearchCommand grep_cmd = { { &GrepCmd_VTable, 1 } };
+    static SedCommand sed_cmd = { { &SedCmd_VTable, 1 } };
+    static AwkCommand awk_cmd = { { &AwkCmd_VTable, 1 } };
     static AppendCommand append = { { &AppendCmd_VTable, 1 } };
     static PrintCommand print = { { &PrintCmd_VTable, 1 } };
     static MkdirCommand mkdir_cmd = { { &MkdirCmd_VTable, 1 } };
@@ -1658,6 +2371,9 @@ void RegisterFileOperationCommands(CommandRegistry *registry) {
     registry->Register(registry, (ICommand*)&rename_command);
     registry->Register(registry, (ICommand*)&create);
     registry->Register(registry, (ICommand*)&search);
+    registry->Register(registry, (ICommand*)&grep_cmd);
+    registry->Register(registry, (ICommand*)&sed_cmd);
+    registry->Register(registry, (ICommand*)&awk_cmd);
     registry->Register(registry, (ICommand*)&append);
     registry->Register(registry, (ICommand*)&print);
     registry->Register(registry, (ICommand*)&mkdir_cmd);

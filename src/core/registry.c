@@ -246,7 +246,7 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
     bool is_stop = _stricmp(verb, "STOP") == 0;
     bool is_initialize = _stricmp(verb, "INITIALIZE") == 0;
     bool is_type = _stricmp(verb, "TYPE") == 0;
-    bool is_search = _stricmp(verb, "SEARCH") == 0;
+    bool is_search = (_stricmp(verb, "SEARCH") == 0 || _stricmp(verb, "GREP") == 0);
     bool is_deassign = _stricmp(verb, "DEASSIGN") == 0;
     bool is_logout = _stricmp(verb, "LOGOUT") == 0;
     bool is_close = _stricmp(verb, "CLOSE") == 0;
@@ -283,6 +283,18 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         allowed[allowed_count++] = "OUTPUT";
         allowed[allowed_count++] = "SKIP";
         allowed[allowed_count++] = "LIMIT";
+        allowed[allowed_count++] = "REGEX";
+        allowed[allowed_count++] = "INVERT";
+        allowed[allowed_count++] = "MATCH";
+        allowed[allowed_count++] = "BEFORE";
+        allowed[allowed_count++] = "AFTER";
+        allowed[allowed_count++] = "CONTEXT";
+        allowed[allowed_count++] = "COUNT";
+        allowed[allowed_count++] = "FILES";
+        allowed[allowed_count++] = "ONLY_MATCH";
+        allowed[allowed_count++] = "RECURSIVE";
+        allowed[allowed_count++] = "SUMMARY";
+        allowed[allowed_count++] = "QUIET";
         allowed[allowed_count++] = "DRYRUN";
         supports_confirm = true;
         supports_dryrun = true;
@@ -644,6 +656,11 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
     } else if (_stricmp(verb, "PIPE") == 0) {
         allowed[allowed_count++] = "DRYRUN";
         supports_dryrun = true;
+    } else if (_stricmp(verb, "SED") == 0) {
+        allowed[allowed_count++] = "REGEX";
+        allowed[allowed_count++] = "EXACT";
+    } else if (_stricmp(verb, "AWK") == 0) {
+        allowed[allowed_count++] = "DELIM";
         if (_stricmp(verb, "SPAWN") == 0) {
             allowed[allowed_count++] = "WAIT";
             allowed[allowed_count++] = "NOTIFY";
@@ -982,7 +999,8 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         if (MatchesPrefix(name, "DUPLICATES") || MatchesPrefix(name, "PUNCTUATION")) valid_negated = true;
         if ((is_type || is_search) &&
             (MatchesPrefix(name, "OUTPUT") || MatchesPrefix(name, "EXACT") ||
-             MatchesPrefix(name, "NUMBERS") || MatchesPrefix(name, "HEADING"))) {
+             MatchesPrefix(name, "NUMBERS") || MatchesPrefix(name, "HEADING") ||
+             (is_search && MatchesPrefix(name, "SUMMARY")))) {
             valid_negated = true;
         }
         bool value_allowed = (is_submit &&
@@ -995,7 +1013,11 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
              (MatchesPrefix(name, "OUTPUT") ||
               (is_type && MatchesPrefix(name, "TAIL")) ||
               (is_search && (MatchesPrefix(name, "SKIP") ||
-                             MatchesPrefix(name, "LIMIT")))));
+                             MatchesPrefix(name, "LIMIT") ||
+                             MatchesPrefix(name, "MATCH") ||
+                             MatchesPrefix(name, "BEFORE") ||
+                             MatchesPrefix(name, "AFTER") ||
+                             MatchesPrefix(name, "CONTEXT")))));
         if (is_initialize &&
             (MatchesPrefix(name, "FS") || MatchesPrefix(name, "LABEL"))) {
             value_allowed = true;
@@ -1042,6 +1064,7 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
             MatchesPrefix(name, "PAYLOAD") ||
             MatchesPrefix(name, "METHOD") || MatchesPrefix(name, "HEADER") ||
             MatchesPrefix(name, "PROXY") || MatchesPrefix(name, "BYPASS") ||
+            MatchesPrefix(name, "DELIM") ||
             MatchesPrefix(name, "LOG_FILE") ||
             MatchesPrefix(name, "SECURITY")) {
             value_allowed = true;
@@ -1052,7 +1075,9 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
              !quals->items[i].has_value) ||
             (is_directory && MatchesPrefix(name, "VERSIONS") &&
              !quals->items[i].has_value) ||
-            (is_search && (MatchesPrefix(name, "SKIP") || MatchesPrefix(name, "LIMIT")) &&
+            (is_search && (MatchesPrefix(name, "SKIP") || MatchesPrefix(name, "LIMIT") ||
+                           MatchesPrefix(name, "BEFORE") || MatchesPrefix(name, "AFTER") ||
+                           MatchesPrefix(name, "CONTEXT") || MatchesPrefix(name, "MATCH")) &&
              !quals->items[i].has_value) ||
             (is_submit && (MatchesPrefix(name, "AT") || MatchesPrefix(name, "AFTER")) &&
              !quals->items[i].has_value) ||
@@ -1078,7 +1103,9 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
         }
         bool numeric_qualifier = (is_type && MatchesPrefix(name, "TAIL") &&
             quals->items[i].has_value) ||
-            (is_search && (MatchesPrefix(name, "SKIP") || MatchesPrefix(name, "LIMIT")));
+            (is_search && (MatchesPrefix(name, "SKIP") || MatchesPrefix(name, "LIMIT") ||
+                           MatchesPrefix(name, "BEFORE") || MatchesPrefix(name, "AFTER") ||
+                           MatchesPrefix(name, "CONTEXT")));
         if (is_stop && MatchesPrefix(name, "IDENTIFICATION")) {
             unsigned long process_id;
             if (!IsNumericVersion(quals->items[i].value, &process_id) || !process_id ||

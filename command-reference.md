@@ -744,18 +744,32 @@
 
 ---
 
-### SEARCH
-**Syntax:** `SEARCH file-spec string`  
-**Summary:** Searches files or `SYS$INPUT` for lines containing the specified text string.  
+### SEARCH (alias: GREP)
+**Syntax:** `SEARCH [file-spec] pattern` (or `GREP [file-spec] pattern`)  
+**Summary:** Searches files or `SYS$INPUT` (piped stdin) for lines matching a literal or regular-expression pattern. Omitting `file-spec` reads from piped stdin automatically and suppresses the summary footer.  
 * **Qualifiers:**  
-  * `/EXACT` — Case-sensitive matching.  
-  * `/NUMBERS` — Displays line numbers.  
-  * `/HEADING` — Displays file header banner.  
-  * `/OUTPUT=file` — Redirects match results to a file.  
+  * `/EXACT` — Case-sensitive matching (default: case-insensitive).  
+  * `/REGEX` — Enables regular-expression matching (`.`, `^`, `$`, `*`, `+`, `?`, `[abc]`, `[^abc]`, `[a-z]`, `\d`, `\w`, `\s`).  
+  * `/INVERT` | `/MATCH=NOR` — Outputs non-matching lines.  
+  * `/BEFORE=n` — Displays `n` lines of leading context before each match.  
+  * `/AFTER=n` — Displays `n` lines of trailing context after each match.  
+  * `/CONTEXT=n` — Displays `n` lines before and after each match.  
+  * `/COUNT` — Prints only the count of matching lines per file.  
+  * `/FILES` — Prints only the names of files containing at least one match.  
+  * `/ONLY_MATCH` — Prints only the matched substring(s) per line.  
+  * `/RECURSIVE` — Recursively scans subdirectories matching the file pattern.  
+  * `/NUMBERS` — Displays source line numbers.  
+  * `/HEADING` | `/NOHEADING` — Forces or suppresses file header banners.  
+  * `/SKIP=n` | `/LIMIT=n` — Skips or caps displayed matching records.  
+  * `/SUMMARY` | `/NOSUMMARY` | `/QUIET` — Controls the summary footer (`Found N matching record(s).`).  
+  * `/OUTPUT=file` — Redirects match results from one exact input file to a file.  
 * **Example:**  
   ```dcl
   $ SEARCH *.c "CreateProcess" /NUMBERS
-  $ PIPE DIRECTORY | SEARCH SYS$INPUT .EXE
+  $ DIRECTORY | SEARCH .EXE
+  $ SEARCH app.log "err[0-9]+" /REGEX /CONTEXT=2
+  $ DIRECTORY | GREP .EXE
+  $ SEARCH *.c "TODO" /RECURSIVE /COUNT
   ```
 
 ---
@@ -1250,3 +1264,38 @@ Triggers a Windows UAC elevation prompt via `ShellExecuteExA("runas")` to launch
 Loads, inspects, and unloads user-defined command modules:
 * **Script modules (`.wclmod`)**: Key/value manifest (`name=`, `version=`, `description=`, `verb=VERB|script|summary`). Place in `%LOCALAPPDATA%\WCL\modules\` to auto-load at startup.
 * **Native DLL plugins (`.dll`)**: Compiled against `src/include/wcl_module.h` (`WCL_MODULE_ABI_VERSION 1`), exporting `WclModule_Init` and optional `WclModule_Shutdown`. See `examples/hello_mod.c`.
+
+---
+
+## Stream Filters (`SED`, `AWK`) & Extended Lexicals
+
+### SED
+`SED "s/pattern/replacement/[g][i]" [file]` | `SED old new [file] [/REGEX] [/EXACT]`  
+Stream substitution filter reusing WCL's compact regex engine and `F$REPLACE`-style substitution. Reads from `[file]` or piped stdin. Supports any delimiter after `s` (e.g., `s|old|new|g`).
+
+### AWK
+`AWK "[/regex/] {print $1, $2 ...}" [file] [/DELIM=c]`  
+Field-splitting stream filter printing selected fields (`$0`..`$N`, `NR`, `NF`) from `[file]` or piped stdin. Splits on whitespace by default, or `/DELIM=c` (e.g., `/DELIM=,` for CSV).
+
+### Extended Lexical Functions
+| Lexical | Purpose |
+| :--- | :--- |
+| `F$REPLACE(string, old, new)` | Replaces all occurrences of `old` with `new` |
+| `F$TRIM(string)` | Trims leading and trailing whitespace |
+| `F$SPLIT_COUNT(delim, string)` | Counts delimited fields |
+| `F$REGEX_MATCH(string, pattern)` | Returns `"TRUE"` or `"FALSE"` |
+| `F$REGEX_REPLACE(string, pattern, repl)` | Replaces all non-overlapping regex matches |
+| `F$CSV(line, index)` | 0-based quote-aware CSV field extraction |
+| `F$HASH(filespec [, alg])` | File digest (`SHA256` default, `SHA1`, `MD5`, `SHA512`) |
+| `F$READ_LINE(filespec, line_num)` | Reads a 1-based line from a file |
+| `F$LINE_COUNT(filespec)` | Counts lines in a file |
+| `F$REALPATH(filespec)` / `F$ABSOLUTE(path)` | Canonical path via `GetFullPathNameA` |
+| `F$FILE_SIZE(filespec)` | File size in bytes |
+| `F$TEMP()` | Active temp directory path |
+| `F$BASE64(string [, "ENCODE"\|"DECODE"])` | Base64 encode/decode |
+| `F$URLENCODE(string)` | URL query percent-encoding |
+| `F$RANDOM([min, max])` | Cryptographic random integer (`BCryptGenRandom`) |
+| `F$GETENV(name)` | Reads a Windows environment variable |
+| `F$HOSTNAME()` | DNS/computer hostname |
+| `F$RESOLVE(hostname)` | DNS lookup returning resolved IPv4/IPv6 address |
+| `F$TIMESTAMP()` | Current Unix epoch seconds |
