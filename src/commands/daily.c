@@ -65,7 +65,14 @@ static int ClipboardCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc,
             ctx->PrintStatus(ctx, 'E', "CLIPOPEN", "Unable to open Windows clipboard");
             return 1;
         }
-        EmptyClipboard();
+        if (!EmptyClipboard()) {
+            DWORD err = GetLastError();
+            CloseClipboard();
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Unable to clear Windows clipboard (error %lu)", (unsigned long)err);
+            ctx->PrintStatus(ctx, 'E', "CLIPFAIL", msg);
+            return 1;
+        }
         CloseClipboard();
         if (log) printf("%%CLIPBOARD-S-CLEARED, Clipboard cleared\n");
         return 0;
@@ -114,7 +121,15 @@ static int ClipboardCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc,
             ctx->PrintStatus(ctx, 'E', "CLIPOPEN", "Unable to open Windows clipboard");
             return 1;
         }
-        EmptyClipboard();
+        if (!EmptyClipboard()) {
+            DWORD err = GetLastError();
+            CloseClipboard();
+            free(data);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Unable to clear Windows clipboard (error %lu)", (unsigned long)err);
+            ctx->PrintStatus(ctx, 'E', "CLIPFAIL", msg);
+            return 1;
+        }
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len + 1);
         if (!hMem) {
             CloseClipboard();
@@ -123,14 +138,24 @@ static int ClipboardCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc,
             return 1;
         }
         char *dst = (char*)GlobalLock(hMem);
-        if (dst) {
-            memcpy(dst, data, len + 1);
-            GlobalUnlock(hMem);
-            if (!SetClipboardData(CF_TEXT, hMem)) {
-                GlobalFree(hMem);
-            }
-        } else {
+        if (!dst) {
             GlobalFree(hMem);
+            CloseClipboard();
+            free(data);
+            ctx->PrintStatus(ctx, 'E', "CLIPFAIL", "Unable to lock clipboard memory");
+            return 1;
+        }
+        memcpy(dst, data, len + 1);
+        GlobalUnlock(hMem);
+        if (!SetClipboardData(CF_TEXT, hMem)) {
+            DWORD err = GetLastError();
+            GlobalFree(hMem);
+            CloseClipboard();
+            free(data);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Unable to write Windows clipboard (error %lu)", (unsigned long)err);
+            ctx->PrintStatus(ctx, 'E', "CLIPFAIL", msg);
+            return 1;
         }
         CloseClipboard();
         free(data);

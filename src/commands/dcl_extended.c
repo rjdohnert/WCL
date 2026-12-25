@@ -1600,6 +1600,8 @@ typedef struct PipeStage {
     char op[4]; /* "|", ";", "&&", "||" */
 } PipeStage;
 
+static int RunPipelineStages(ExecutionContext *ctx, CommandRegistry *reg, PipeStage *stages, int stage_count);
+
 static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
     if (argc < 2) {
@@ -1661,11 +1663,117 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         return 1;
     }
 
+    return RunPipelineStages(ctx, (CommandRegistry*)ctx->registry, stages, stage_count);
+}
+
+int ExecutePipelineLine(ExecutionContext *ctx, CommandRegistry *registry, const char *pipeline_line) {
+    if (!pipeline_line) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: PIPE command-1 | command-2 [ | command-3 ... ]");
+        return 1;
+    }
+    const char *p = pipeline_line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: PIPE command-1 | command-2 [ | command-3 ... ]");
+        return 1;
+    }
+    if (_strnicmp(p, "/DRYRUN", 7) == 0 && (p[7] == '\0' || isspace((unsigned char)p[7]))) {
+        printf("%%WCL-I-DRYRUN, DRYRUN: would execute pipelined commands\n");
+        return 0;
+    }
+
+    int stage_cap = 16;
+    PipeStage *stages = (PipeStage *)calloc((size_t)stage_cap, sizeof(PipeStage));
+    if (!stages) {
+        ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory allocating pipeline stages");
+        return 1;
+    }
+    int stage_count = 0;
+    size_t out_len = 0;
+    bool in_quotes = false;
+
+    while (*p) {
+        char ch = *p;
+        if (ch == '"') {
+            in_quotes = !in_quotes;
+            if (out_len + 1 < sizeof(stages[stage_count].cmd)) {
+                stages[stage_count].cmd[out_len++] = ch;
+            }
+            p++;
+            continue;
+        }
+        if (!in_quotes) {
+            const char *op = NULL;
+            size_t op_len = 0;
+            if (ch == '&' && p[1] == '&') { op = "&&"; op_len = 2; }
+            else if (ch == '|' && p[1] == '|') { op = "||"; op_len = 2; }
+            else if (ch == '|') { op = "|"; op_len = 1; }
+            else if (ch == ';') { op = ";"; op_len = 1; }
+
+            if (op) {
+                while (out_len > 0 && isspace((unsigned char)stages[stage_count].cmd[out_len - 1])) {
+                    stages[stage_count].cmd[--out_len] = '\0';
+                }
+                if (out_len > 0) {
+                    if (stage_count + 1 >= stage_cap) {
+                        if (stage_cap >= 128) {
+                            p += op_len;
+                            while (*p && isspace((unsigned char)*p)) p++;
+                            out_len = 0;
+                            continue;
+                        }
+                        int new_cap = stage_cap * 2;
+                        PipeStage *grown = (PipeStage *)realloc(stages, (size_t)new_cap * sizeof(PipeStage));
+                        if (!grown) {
+                            p += op_len;
+                            while (*p && isspace((unsigned char)*p)) p++;
+                            out_len = 0;
+                            continue;
+                        }
+                        memset(grown + stage_cap, 0, (size_t)(new_cap - stage_cap) * sizeof(PipeStage));
+                        stages = grown;
+                        stage_cap = new_cap;
+                    }
+                    CopyString(stages[stage_count].op, sizeof(stages[stage_count].op), op);
+                    stage_count++;
+                    stages[stage_count].cmd[0] = '\0';
+                    stages[stage_count].op[0] = '\0';
+                    out_len = 0;
+                }
+                p += op_len;
+                while (*p && isspace((unsigned char)*p)) p++;
+                continue;
+            }
+        }
+        if (out_len == 0 && !in_quotes && isspace((unsigned char)ch)) {
+            p++;
+            continue;
+        }
+        if (out_len + 1 < sizeof(stages[stage_count].cmd)) {
+            stages[stage_count].cmd[out_len++] = ch;
+            stages[stage_count].cmd[out_len] = '\0';
+        }
+        p++;
+    }
+    while (out_len > 0 && isspace((unsigned char)stages[stage_count].cmd[out_len - 1])) {
+        stages[stage_count].cmd[--out_len] = '\0';
+    }
+    if (out_len > 0) stage_count++;
+
+    if (stage_count == 0) {
+        free(stages);
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "No commands provided to PIPE");
+        return 1;
+    }
+
+    return RunPipelineStages(ctx, registry, stages, stage_count);
+}
+
+static int RunPipelineStages(ExecutionContext *ctx, CommandRegistry *reg, PipeStage *stages, int stage_count) {
     /* True streaming CreatePipe fast-path when all stages are connected by '|' and external */
     if (stage_count > 1) {
         bool all_pipe = true;
         bool all_external = true;
-        CommandRegistry *reg = (CommandRegistry*)ctx->registry;
         for (int s = 0; s < stage_count; ++s) {
             if (s < stage_count - 1 && strcmp(stages[s].op, "|") != 0) { all_pipe = false; break; }
             char first[64] = {0};
@@ -1849,8 +1957,8 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
                         }
                         last_rc = ExecuteCommandLine(ctx, reg, stages[s].cmd, false);
                         fflush(stdout);
-                        if (saved_out != -1) { _dup2(saved_out, 1); _close(saved_out); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-                        if (saved_in != -1) { _dup2(saved_in, 0); _close(saved_in); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+                        if (saved_out != -1) { _dup2(saved_out, 1); _close(saved_out); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+                        if (saved_in != -1) { _dup2(saved_in, 0); _close(saved_in); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
                         if (s < stage_count - 1 && wpipes[s] != INVALID_HANDLE_VALUE) { CloseHandle(wpipes[s]); wpipes[s] = INVALID_HANDLE_VALUE; }
                         if (s > 0 && rpipes[s - 1] != INVALID_HANDLE_VALUE) { CloseHandle(rpipes[s - 1]); rpipes[s - 1] = INVALID_HANDLE_VALUE; }
                     }
@@ -1927,7 +2035,6 @@ fallback_pipeline:
             }
         }
 
-        CommandRegistry *reg = (CommandRegistry*)ctx->registry;
         last_status = ExecuteCommandLine(ctx, reg, stages[s].cmd, false);
 
         fflush(stdout);
@@ -1935,12 +2042,12 @@ fallback_pipeline:
         if (saved_stdout != -1) {
             _dup2(saved_stdout, 1);
             _close(saved_stdout);
-            SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut);
+            SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
         }
         if (saved_stdin != -1) {
             _dup2(saved_stdin, 0);
             _close(saved_stdin);
-            SetStdHandle(STD_INPUT_HANDLE, orig_hIn);
+            SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0));
         }
 
         if (in_file[0]) {

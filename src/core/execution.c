@@ -1,4 +1,5 @@
 #include "../include/wcl_internal.h"
+#include "../commands/dcl_extended.h"
 #include <fcntl.h>
 #include <share.h>
 #include <sys/stat.h>
@@ -12,6 +13,57 @@ typedef struct CommandRedirects {
     bool stderr_append;
     bool stderr_to_stdout;
 } CommandRedirects;
+
+static bool ShouldAutoPipe(const char *command, CommandRegistry *registry, ExecutionContext *ctx) {
+    if (!command || !command[0]) return false;
+    bool in_quotes = false;
+    bool has_spaced_pipe = false;
+    bool has_tight_pipe = false;
+    for (size_t i = 0; command[i]; ++i) {
+        if (command[i] == '"') {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if (in_quotes) continue;
+        if (command[i] == '|') {
+            bool prev_pipe = (i > 0 && command[i - 1] == '|');
+            bool next_pipe = (command[i + 1] == '|');
+            if (!prev_pipe && !next_pipe) {
+                bool prev_space = (i > 0 && isspace((unsigned char)command[i - 1]));
+                bool next_space = (command[i + 1] != '\0' && isspace((unsigned char)command[i + 1]));
+                if (prev_space || next_space) {
+                    has_spaced_pipe = true;
+                    break;
+                }
+                has_tight_pipe = true;
+            }
+        }
+    }
+    if (has_spaced_pipe) return true;
+    if (!has_tight_pipe) return false;
+
+    /* For unspaced '|' (e.g. directory|wc vs meta.bat a|echo), only treat it as
+       a pipeline when the first token is a built-in command or symbol alias. */
+    char first_tok[MAX_PATH] = {0};
+    const char *fp = command;
+    while (*fp && isspace((unsigned char)*fp)) fp++;
+    bool fq = (*fp == '"');
+    if (fq) fp++;
+    size_t fl = 0;
+    while (*fp && (fq ? *fp != '"' : (!isspace((unsigned char)*fp) && *fp != '/' && *fp != '|')) && fl + 1 < sizeof(first_tok)) {
+        first_tok[fl++] = *fp++;
+    }
+    first_tok[fl] = '\0';
+    if (!first_tok[0]) return false;
+    bool ambig = false;
+    if (registry && (registry->Resolve(registry, first_tok, &ambig) != NULL || ambig)) {
+        return true;
+    }
+    if (ctx && GetSymbol(ctx, first_tok) != NULL) {
+        return true;
+    }
+    return false;
+}
 
 static void ParseRedirections(const char *input, CommandRedirects *r) {
     memset(r, 0, sizeof(*r));
@@ -320,11 +372,23 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
         }
     }
 
-    /* Check for shell redirections (skip for PIPE which handles stages itself) */
+    /* Check for shell redirections and pipelines (PIPE verb or unquoted '|') */
     CommandRedirects redir;
     memset(&redir, 0, sizeof(redir));
     bool is_pipe_verb = (_strnicmp(expanded_command, "PIPE", 4) == 0 &&
-                         (expanded_command[4] == '\0' || isspace((unsigned char)expanded_command[4])));
+                         (expanded_command[4] == '\0' ||
+                          isspace((unsigned char)expanded_command[4]) ||
+                          expanded_command[4] == '/'));
+    if (is_pipe_verb) {
+        int status = ExecutePipelineLine(ctx, registry, expanded_command + 4);
+        ctx->last_status = (DWORD)status;
+        return status;
+    }
+    if (ShouldAutoPipe(expanded_command, registry, ctx)) {
+        int status = ExecutePipelineLine(ctx, registry, expanded_command);
+        ctx->last_status = (DWORD)status;
+        return status;
+    }
     bool consumed_user_out = false, consumed_user_err = false, consumed_user_in = false;
     bool is_define_or_assign = (_strnicmp(expanded_command, "DEFINE", 6) == 0 && isspace((unsigned char)expanded_command[6])) ||
                                (_strnicmp(expanded_command, "ASSIGN", 6) == 0 && isspace((unsigned char)expanded_command[6]));
@@ -382,7 +446,7 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
             _close(fd);
             SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
         } else {
-            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
             ctx->PrintStatus(ctx, 'E', "OPENOUT", "Unable to open redirected output file");
             ctx->last_status = 1;
             return 1;
@@ -403,8 +467,8 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
             _close(fd);
             SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
         } else {
-            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
             ctx->PrintStatus(ctx, 'E', "OPENERR", "Unable to open redirected error file");
             ctx->last_status = 1;
             return 1;
@@ -431,9 +495,9 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
             !GetSymbol(ctx, first_tok)) {
             int ext_status = LaunchExternalApplication(ctx, expanded_command);
             fflush(stdout); fflush(stderr);
-            if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, orig_hErr); }
-            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+            if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2)); }
+            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
             ctx->last_status = (DWORD)ext_status;
             return ext_status;
         }
@@ -447,17 +511,17 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
         ctx->PrintStatus(ctx, 'E', "SYNTAX", "Invalid or oversized command line");
         for (int i = 0; i < argc; ++i) free(argv[i]);
         fflush(stdout); fflush(stderr);
-        if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, orig_hErr); }
-        if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-        if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+        if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2)); }
+        if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+        if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
         ctx->last_status = 1;
         return 1;
     }
     if (argc == 0) {
         fflush(stdout); fflush(stderr);
-        if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, orig_hErr); }
-        if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-        if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+        if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2)); }
+        if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+        if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
         return 0;
     }
 
@@ -494,9 +558,9 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
                 status = 1;
             }
             fflush(stdout); fflush(stderr);
-            if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, orig_hErr); }
-            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+            if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2)); }
+            if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+            if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
             return status;
         }
         status = LaunchExternalApplication(ctx, expanded_command);
@@ -507,9 +571,9 @@ int ExecuteCommandLine(ExecutionContext *ctx, CommandRegistry *registry, const c
     }
     for (int i = 0; i < argc; ++i) free(argv[i]);
     fflush(stdout); fflush(stderr);
-    if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, orig_hErr); }
-    if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
-    if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+    if (saved_stderr != -1) { _dup2(saved_stderr, 2); _close(saved_stderr); SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2)); }
+    if (saved_stdout != -1) { _dup2(saved_stdout, 1); _close(saved_stdout); SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1)); }
+    if (saved_stdin != -1) { _dup2(saved_stdin, 0); _close(saved_stdin); SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0)); }
     ctx->last_status = (DWORD)status;
     return status;
 }

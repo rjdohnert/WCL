@@ -663,13 +663,34 @@ int SysInfo_SetClipboard(ExecutionContext *ctx, int argc, char **argv, Qualifier
         SI_PrintErr(ctx, "CLIPFAIL", "Unable to open clipboard (error %lu)", GetLastError());
         return 1;
     }
-    EmptyClipboard();
+    if (!EmptyClipboard()) {
+        DWORD err = GetLastError();
+        CloseClipboard();
+        SI_PrintErr(ctx, "CLIPFAIL", "Unable to clear clipboard (error %lu)", (unsigned long)err);
+        return 1;
+    }
     size_t len = strlen(text);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len + 1);
-    if (hMem) {
-        char *dst = (char*)GlobalLock(hMem);
-        if (dst) { memcpy(dst, text, len + 1); GlobalUnlock(hMem); SetClipboardData(CF_TEXT, hMem); }
-        else GlobalFree(hMem);
+    if (!hMem) {
+        CloseClipboard();
+        SI_PrintErr(ctx, "NOMEM", "Unable to allocate clipboard memory");
+        return 1;
+    }
+    char *dst = (char*)GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        SI_PrintErr(ctx, "CLIPFAIL", "Unable to lock clipboard memory");
+        return 1;
+    }
+    memcpy(dst, text, len + 1);
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(CF_TEXT, hMem)) {
+        DWORD err = GetLastError();
+        GlobalFree(hMem);
+        CloseClipboard();
+        SI_PrintErr(ctx, "CLIPFAIL", "Unable to write clipboard (error %lu)", (unsigned long)err);
+        return 1;
     }
     CloseClipboard();
     printf("%%SET-S-CLIPBOARD, Clipboard updated (%zu byte(s))\n", len);
