@@ -16,3 +16,6 @@ src/*.pdb
 # Stray build/test artifacts
 build/MAIN.TXT
 src/probe.txt*
+
+# Local HTML drafts / release notes
+*.html
