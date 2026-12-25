@@ -1,5 +1,7 @@
 #include "../include/wcl_internal.h"
 #include "process.h"
+#include "sysinfo_native.h"
+#include "trace.h"
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <winioctl.h>
@@ -48,6 +50,15 @@ int DefineCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
     if (!ctx->SetLogical(ctx, argv[1], argv[2])) {
         ctx->PrintStatus(ctx, 'E', "LOGNAMFAIL", "Logical name or equivalence string is invalid or the table is full");
         return 1;
+    }
+    if (quals->HasQualifier(quals, "USER")) {
+        if (_stricmp(argv[1], "SYS$OUTPUT") == 0) {
+            CopyString(ctx->user_sys_output, sizeof(ctx->user_sys_output), argv[2]);
+        } else if (_stricmp(argv[1], "SYS$ERROR") == 0) {
+            CopyString(ctx->user_sys_error, sizeof(ctx->user_sys_error), argv[2]);
+        } else if (_stricmp(argv[1], "SYS$INPUT") == 0) {
+            CopyString(ctx->user_sys_input, sizeof(ctx->user_sys_input), argv[2]);
+        }
     }
     if (superseding && !quals->HasQualifier(quals, "NOLOG")) {
         printf("Logical name %s superseded: %s -> %s\n", argv[1], previous, argv[2]);
@@ -449,6 +460,8 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
             CloseHandle(pi.hProcess);
             ok = (code == 0);
         }
+        SecureZeroMemory(net_cmd, sizeof(net_cmd));
+        SecureZeroMemory(new_password, sizeof(new_password));
 
         if (ok) {
             printf("%%SET-S-PASSWORD, Password successfully updated for %s\n", target_user);
@@ -459,7 +472,312 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
         }
     }
 
-    const char *subcommands[] = { "NOON", "ON", "NOVERIFY", "VERIFY", "PROMPT", "DEFAULT" };
+    /* SET SECURITY / SET PROTECTION file [/PROTECTION=...] [/ACL=...] [/CONFIRM] [/DRYRUN] */
+    if (argc > 1 && strlen(argv[1]) >= 2 && (MatchesPrefix(argv[1], "SECURITY") || MatchesPrefix(argv[1], "PROTECTION"))) {
+        if (argc < 3) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "SET SECURITY/PROTECTION requires a file or directory path");
+            return 1;
+        }
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, argv[2], false, path, sizeof(path))) {
+            ctx->PrintStatus(ctx, 'E', "BADSPEC", "Unable to resolve target file specification");
+            return 1;
+        }
+        const char *acl = quals->HasQualifier(quals, "ACL") ? quals->GetQualifierValue(quals, "ACL") :
+                          (quals->HasQualifier(quals, "PROTECTION") ? quals->GetQualifierValue(quals, "PROTECTION") : NULL);
+        if (!acl || !acl[0]) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Specify /ACL=\"user:perm\" (e.g. F, M, RX, R) or /PROTECTION=...");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "apply ACL '%s' to %s", acl, path);
+            ReportDryRun(ctx, "set security", desc);
+            return 0;
+        }
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, "Modify NTFS ACL on", path);
+            if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        }
+        char cmd[WCL_MAX_INPUT];
+        snprintf(cmd, sizeof(cmd), "icacls.exe \"%s\" /grant \"%s\"", path, acl);
+        int rc = 1;
+        {
+            SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+            HANDLE hNull = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            STARTUPINFOA si; PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            ZeroMemory(&pi, sizeof(pi));
+            if (hNull != INVALID_HANDLE_VALUE) {
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdOutput = hNull; si.hStdError = hNull;
+                si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            }
+            if (CreateProcessA(NULL, cmd, NULL, NULL, hNull != INVALID_HANDLE_VALUE,
+                CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
+                rc = (int)ec;
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            }
+            if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+        }
+        if (rc == 0) {
+            printf("%%SET-S-ACLSET, Updated ACL on %s (%s)\n", path, acl);
+            return 0;
+        }
+        ctx->PrintStatus(ctx, 'E', "ACLFAIL", "Failed to update NTFS ACL (check syntax and privileges)");
+        return 1;
+    }
+
+    /* SET NETWORK adapter ENABLE|DISABLE [/CONFIRM] [/DRYRUN] */
+    if (argc > 1 && strlen(argv[1]) >= 2 && MatchesPrefix(argv[1], "NETWORK")) {
+        if (argc < 4) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SET NETWORK <adapter> ENABLE|DISABLE [/CONFIRM] [/DRYRUN]");
+            return 1;
+        }
+        const char *adapter = argv[2];
+        const char *state = argv[3];
+        bool enable = _stricmp(state, "ENABLE") == 0 || _stricmp(state, "ENABLED") == 0 || _stricmp(state, "ON") == 0;
+        bool disable = _stricmp(state, "DISABLE") == 0 || _stricmp(state, "DISABLED") == 0 || _stricmp(state, "OFF") == 0;
+        if (!enable && !disable) {
+            ctx->PrintStatus(ctx, 'E', "IVQUAL", "SET NETWORK state must be ENABLE or DISABLE");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "%s network adapter '%s'", enable ? "enable" : "disable", adapter);
+            ReportDryRun(ctx, "set network", desc);
+            return 0;
+        }
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, enable ? "Enable adapter" : "Disable adapter", adapter);
+            if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        }
+        char cmd[WCL_MAX_INPUT];
+        snprintf(cmd, sizeof(cmd), "netsh.exe interface set interface name=\"%s\" admin=%s",
+            adapter, enable ? "ENABLED" : "DISABLED");
+        int rc = 1;
+        {
+            SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+            HANDLE hNull = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            STARTUPINFOA si; PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            ZeroMemory(&pi, sizeof(pi));
+            if (hNull != INVALID_HANDLE_VALUE) {
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdOutput = hNull; si.hStdError = hNull;
+                si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            }
+            if (CreateProcessA(NULL, cmd, NULL, NULL, hNull != INVALID_HANDLE_VALUE,
+                CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
+                rc = (int)ec;
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            }
+            if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+        }
+        if (rc == 0) {
+            printf("%%SET-S-NETSET, Network adapter '%s' set to %s\n", adapter, enable ? "ENABLED" : "DISABLED");
+            return 0;
+        }
+        ctx->PrintStatus(ctx, 'E', "NETFAIL", "Failed to modify network adapter (administrative privileges may be required)");
+        return 1;
+    }
+
+    /* SET QUEUE / SET ENTRY task-or-entry ENABLE|DISABLE|HOLD|RELEASE [/PRIORITY=n] [/CONFIRM] [/DRYRUN] */
+    if (argc > 1 && strlen(argv[1]) >= 2 && (MatchesPrefix(argv[1], "QUEUE") || MatchesPrefix(argv[1], "ENTRY"))) {
+        if (argc < 3) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SET QUEUE|ENTRY <name-or-id> [ENABLE|DISABLE|HOLD|RELEASE] [/PRIORITY=n] [/DRYRUN]");
+            return 1;
+        }
+        const char *target = argv[2];
+        const char *action = (argc >= 4) ? argv[3] : "";
+        bool hold = _stricmp(action, "HOLD") == 0 || _stricmp(action, "DISABLE") == 0 || _stricmp(action, "STOP") == 0;
+        bool release = _stricmp(action, "RELEASE") == 0 || _stricmp(action, "ENABLE") == 0 || _stricmp(action, "START") == 0;
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "modify queue/entry '%s' (%s)", target, action[0] ? action : "attributes");
+            ReportDryRun(ctx, "set queue/entry", desc);
+            return 0;
+        }
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, "Modify queue/entry", target);
+            if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        }
+        if (quals->HasQualifier(quals, "PRIORITY")) {
+            int entry_id = atoi(target);
+            long pri = atol(quals->GetQualifierValue(quals, "PRIORITY"));
+            DWORD pclass = NORMAL_PRIORITY_CLASS;
+            if (pri <= 4) pclass = IDLE_PRIORITY_CLASS;
+            else if (pri >= 13) pclass = HIGH_PRIORITY_CLASS;
+            else if (pri >= 10) pclass = ABOVE_NORMAL_PRIORITY_CLASS;
+            else if (pri <= 6) pclass = BELOW_NORMAL_PRIORITY_CLASS;
+            for (int i = 0; i < ctx->background_job_count; ++i) {
+                if (ctx->background_jobs[i].entry_id == entry_id && ctx->background_jobs[i].active &&
+                    ctx->background_jobs[i].hProcess) {
+                    if (SetPriorityClass(ctx->background_jobs[i].hProcess, pclass)) {
+                        printf("%%SET-S-ENTRYPRI, Updated priority for job entry %d\n", entry_id);
+                        return 0;
+                    }
+                }
+            }
+        }
+        if (hold || release) {
+            char cmd[WCL_MAX_INPUT];
+            snprintf(cmd, sizeof(cmd), "schtasks.exe /change /tn \"%s\" %s",
+                target, hold ? "/disable" : "/enable");
+            int rc = 1;
+            {
+                SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+                HANDLE hNull = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                STARTUPINFOA si; PROCESS_INFORMATION pi;
+                ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+                ZeroMemory(&pi, sizeof(pi));
+                if (hNull != INVALID_HANDLE_VALUE) {
+                    si.dwFlags = STARTF_USESTDHANDLES;
+                    si.hStdOutput = hNull; si.hStdError = hNull;
+                    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+                }
+                if (CreateProcessA(NULL, cmd, NULL, NULL, hNull != INVALID_HANDLE_VALUE,
+                    CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
+                    rc = (int)ec;
+                    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                }
+                if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+            }
+            if (rc == 0) {
+                printf("%%SET-S-QUEUESET, Task '%s' %s\n", target, hold ? "disabled (held)" : "enabled (released)");
+                return 0;
+            }
+        }
+        ctx->PrintStatus(ctx, 'E', "NOENTRY", "Unable to update specified queue or entry");
+        return 1;
+    }
+
+    /* SET WATCH FILE [dir] -> native ReadDirectoryChangesW watcher */
+    if (argc > 2 && MatchesPrefix(argv[1], "WATCH") && MatchesPrefix(argv[2], "FILE")) {
+        return WatchDirectoryNative(ctx, argc >= 4 ? argv[3] : NULL, quals);
+    }
+
+    /* SET ENVIRONMENT name value */
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "ENVIRONMENT")) {
+        if (argc < 4) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SET ENVIRONMENT <name> <value>");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "set environment %s = %s", argv[2], argv[3]);
+            ReportDryRun(ctx, "set environment", desc);
+            return 0;
+        }
+        if (!SetEnvironmentVariableA(argv[2], argv[3])) {
+            ctx->PrintStatus(ctx, 'E', "ENVFAIL", "Unable to set environment variable");
+            return 1;
+        }
+        printf("%%SET-S-ENVSET, Environment variable %s updated\n", argv[2]);
+        return 0;
+    }
+
+    /* SET CLIPBOARD / PRIORITY / AFFINITY / TITLE / HOSTS / DNS (pure Win32) */
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "CLIPBOARD")) {
+        return SysInfo_SetClipboard(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "PRIORITY")) {
+        return SysInfo_SetPriority(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "AFFINITY")) {
+        return SysInfo_SetAffinity(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "TITLE")) {
+        return SysInfo_SetTitle(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 4 && _stricmp(argv[1], "HOSTS") == 0) {
+        return SysInfo_SetHosts(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && _stricmp(argv[1], "DNS") == 0) {
+        return SysInfo_SetDns(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && _stricmp(argv[1], "PATH") == 0) {
+        return SysInfo_SetPath(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "HIDDEN")) {
+        return SysInfo_SetHidden(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 4 && MatchesPrefix(argv[1], "READONLY")) {
+        return SysInfo_SetReadonly(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 3 && MatchesPrefix(argv[1], "POWER")) {
+        return SysInfo_SetPower(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 4 && MatchesPrefix(argv[1], "SCHEDULE")) {
+        return SysInfo_SetSchedule(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && _stricmp(argv[1], "USER") == 0) {
+        return SysInfo_SetUser(ctx, argc, argv, quals);
+    }
+
+    /* SET CONTROL[=(Y,T)] / SET NOCONTROL[=(Y,T)] */
+    if (argc > 1 && strlen(argv[1]) >= 3 &&
+        (MatchesPrefix(argv[1], "CONTROL") || MatchesPrefix(argv[1], "NOCONTROL") ||
+         _strnicmp(argv[1], "CONTROL=", 8) == 0 || _strnicmp(argv[1], "NOCONTROL=", 10) == 0)) {
+        bool disable = (_strnicmp(argv[1], "NO", 2) == 0);
+        SetConsoleCtrlHandler(NULL, disable ? TRUE : FALSE);
+        printf("%%SET-S-CONTROL, Console Ctrl+Y/Ctrl+C interruption %s\n",
+            disable ? "disabled" : "enabled");
+        return 0;
+    }
+
+    /* SET SYMBOL name value  (or /LOCAL /GLOBAL) */
+    if (argc > 1 && strlen(argv[1]) >= 2 && MatchesPrefix(argv[1], "SYMBOL")) {
+        if (argc < 4) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SET SYMBOL <name> <value>");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "set symbol %s = %s", argv[2], argv[3]);
+            ReportDryRun(ctx, "set symbol", desc);
+            return 0;
+        }
+        if (!SetSymbol(ctx, argv[2], argv[3])) {
+            ctx->PrintStatus(ctx, 'E', "SYMFULL", "Unable to define symbol (invalid name or table full)");
+            return 1;
+        }
+        printf("%%SET-S-SYMSET, Symbol %s updated\n", argv[2]);
+        return 0;
+    }
+
+    /* SET KEY key-name definition */
+    if (argc > 1 && strlen(argv[1]) >= 2 && MatchesPrefix(argv[1], "KEY")) {
+        if (argc < 4) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: SET KEY <key-name> <command-definition>");
+            return 1;
+        }
+        char logical[64];
+        snprintf(logical, sizeof(logical), "WCL$KEY_%s", argv[2]);
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            char desc[WCL_MAX_INPUT];
+            snprintf(desc, sizeof(desc), "bind key %s -> %s", argv[2], argv[3]);
+            ReportDryRun(ctx, "set key", desc);
+            return 0;
+        }
+        if (!ctx->SetLogical(ctx, logical, argv[3])) {
+            ctx->PrintStatus(ctx, 'E', "KEYFAIL", "Unable to store key definition");
+            return 1;
+        }
+        printf("%%SET-S-KEYDEF, Key %s defined as \"%s\"\n", argv[2], argv[3]);
+        return 0;
+    }
+
+    const char *subcommands[] = { "NOON", "ON", "NOVERIFY", "VERIFY", "PROMPT", "DEFAULT", "LOCATION" };
     int selected = -1;
     int match_count = 0;
     if (argc > 1) {
@@ -480,7 +798,7 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
     bool set_noverify = selected == 2;
     bool set_verify = selected == 3;
     bool set_prompt = selected == 4;
-    bool set_default = selected == 5;
+    bool set_default = (selected == 5 || selected == 6);
     bool valid_arguments = (set_noon || set_on || set_noverify || set_verify) ?
         argc == 2 : ((set_prompt || set_default) && argc == 3);
     char default_path[MAX_PATH];
@@ -496,7 +814,7 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
             ctx->PrintStatus(ctx, 'E', "TOOMANY", "Too many arguments for SET");
         } else {
             ctx->PrintStatus(ctx, 'E', "IVSUBVERB",
-                "Invalid SET subcommand or argument count (ON, NOON, VERIFY, NOVERIFY, PROMPT, DEFAULT, PASSWORD, FILE, PROCESS, TERMINAL)");
+                "Invalid SET subcommand or argument count (ON, NOON, VERIFY, NOVERIFY, PROMPT, DEFAULT, PASSWORD, FILE, PROCESS, TERMINAL, HOST, TIME, SECURITY, PROTECTION, NETWORK, QUEUE, ENTRY, SYMBOL, KEY, ENVIRONMENT, CONTROL, CLIPBOARD, PRIORITY, AFFINITY, TITLE, HOSTS, DNS, PATH, HIDDEN, READONLY, POWER, SCHEDULE, USER)");
         }
         return 1;
     }
@@ -552,7 +870,21 @@ const char* SetCmd_GetSummary(ICommand *self) { (void)self; return "Sets control
 const char* SetCmd_GetHelp(ICommand *self) {
     (void)self;
     return "SET option [arguments...]\n"
-           "  Subcommands: DEFAULT, PROMPT, ON, NOON, VERIFY, NOVERIFY, TIME, HOST, TERMINAL, PROCESS, FILE, PASSWORD\n"
+           "  Subcommands: DEFAULT (alias: LOCATION), PROMPT, ON, NOON, VERIFY, NOVERIFY, TIME, HOST, TERMINAL,\n"
+           "               PROCESS, FILE, PASSWORD, SECURITY, PROTECTION, NETWORK, QUEUE, ENTRY, SYMBOL, KEY,\n"
+           "               ENVIRONMENT, CONTROL/NOCONTROL, CLIPBOARD, PRIORITY, AFFINITY, TITLE, HOSTS, DNS,\n"
+           "               PATH, HIDDEN, READONLY, POWER, SCHEDULE, USER\n"
+           "  Examples:\n"
+           "    SET USER guest DISABLE /DRYRUN\n"
+           "    SET SCHEDULE \"MyTask\" DISABLE /DRYRUN\n"
+           "    SET TITLE \"WCL Build Console\"\n"
+           "    SET CLIPBOARD \"Hello WCL\"\n"
+           "    SET PRIORITY 1234 HIGH /DRYRUN\n"
+           "    SET AFFINITY 1234 0x0F /DRYRUN\n"
+           "    SET HOSTS ADD 127.0.0.1 dev.local /DRYRUN\n"
+           "    SET DNS \"Ethernet\" 1.1.1.1,8.8.8.8 /DRYRUN\n"
+           "    SET SECURITY file.txt /ACL=\"Users:RX\" /CONFIRM\n"
+           "    SET NETWORK \"Ethernet\" DISABLE /DRYRUN\n"
            "  WCL extensions: /CONFIRM, /DRYRUN.";
 }
 
@@ -718,13 +1050,11 @@ int StopCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
     bool by_pid = pid_text != NULL;
     DWORD requested_pid = 0;
     if (by_pid) {
-        unsigned long parsed_pid = 0;
-        if (!IsNumericVersion(pid_text, &parsed_pid) || !parsed_pid || parsed_pid > MAXDWORD) {
+        if (!ParseWclPid(pid_text, &requested_pid)) {
             ctx->PrintStatus(ctx, 'E', "BADPID",
-                "/IDENTIFICATION requires a positive decimal Windows process ID");
+                "/IDENTIFICATION requires a positive Windows PID (decimal or OpenVMS hex)");
             return 1;
         }
-        requested_pid = (DWORD)parsed_pid;
     }
 
     DWORD process_id = 0;

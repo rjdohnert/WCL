@@ -10,6 +10,8 @@ bool RunTaskSchedulerCommand(const char *arguments, char *output, size_t output_
 bool IsWclTaskName(const char *name);
 bool ParseTaskCsvFirstField(const char *line, char *field, size_t capacity, const char **remaining);
 int ShowWclTaskQueue(ExecutionContext *ctx);
+int GetPersistedBatchJobsCount(bool prune);
+bool CancelPersistedBatchJob(int entry_id);
 int DeleteWclScheduledTask(ExecutionContext *ctx, const char *task_name);
 int RunCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 const char* RunCmd_GetVerb(ICommand *self);

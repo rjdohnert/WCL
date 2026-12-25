@@ -1,0 +1,18 @@
+# Compiled binaries & debug symbols
+build/*.exe
+build/*.pdb
+build/*.obj
+build/*.ilk
+installer/*.exe
+src/wcl.exe
+src/*.pdb
+*.obj
+*.pdb
+*.ilk
+
+# Packaged release archives
+/*.zip
+
+# Stray build/test artifacts
+build/MAIN.TXT
+src/probe.txt*

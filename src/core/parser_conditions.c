@@ -63,6 +63,14 @@ void FormatFileSizeMetric(ULONGLONG bytes, char *buf, size_t len) {
 /* ----------------------------------------------------------------------------
  * Lexer and Parser (Qualifiers & Parameter Splitting)
  * ---------------------------------------------------------------------------- */
+static void FreeParsedArgs(int *argc, char **argv) {
+    for (int i = 0; i < *argc; ++i) {
+        free(argv[i]);
+        argv[i] = NULL;
+    }
+    *argc = 0;
+}
+
 bool ParseCommandLine(char *line, int *argc, char **argv, QualifierList *quals) {
     *argc = 0;
     quals->count = 0;
@@ -71,15 +79,31 @@ bool ParseCommandLine(char *line, int *argc, char **argv, QualifierList *quals) 
     while (*p && isspace((unsigned char)*p)) p++;
 
     while (*p) {
+        bool is_unix_path = false;
         if (*p == '/') {
+            const char *sp = p + 1;
+            bool has_second_slash = false;
+            bool has_eq_before = false;
+            bool has_lower_or_dot = false;
+            while (*sp && !isspace((unsigned char)*sp) && *sp != '|' && *sp != ';') {
+                if (*sp == '=') { has_eq_before = true; break; }
+                if (*sp == '/') has_second_slash = true;
+                if (islower((unsigned char)*sp) || *sp == '.') has_lower_or_dot = true;
+                sp++;
+            }
+            if (has_second_slash && !has_eq_before && has_lower_or_dot) {
+                is_unix_path = true;
+            }
+        }
+        if (*p == '/' && !is_unix_path) {
             p++;
             int qidx = 0;
-            if (quals->count >= WCL_MAX_QUALIFIERS) return false;
+            if (quals->count >= WCL_MAX_QUALIFIERS) { FreeParsedArgs(argc, argv); return false; }
             Qualifier *q = &quals->items[quals->count];
             while (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '=' && qidx < (int)sizeof(q->name) - 1) {
                 q->name[qidx++] = *p++;
             }
-            if (qidx == 0 || (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '=')) return false;
+            if (qidx == 0 || (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '=')) { FreeParsedArgs(argc, argv); return false; }
             q->name[qidx] = '\0';
             q->has_value = false;
             q->value[0] = '\0';
@@ -94,43 +118,60 @@ bool ParseCommandLine(char *line, int *argc, char **argv, QualifierList *quals) 
                     q->value[vidx++] = *p++;
                 }
                 if (quoted_value) {
-                    if (*p != '"') return false;
+                    if (*p != '"') { FreeParsedArgs(argc, argv); return false; }
                     p++;
                 }
-                if (*p && !isspace((unsigned char)*p) && *p != '/') return false;
+                if (*p && !isspace((unsigned char)*p) && *p != '/') { FreeParsedArgs(argc, argv); return false; }
                 q->value[vidx] = '\0';
                 q->has_value = true;
             }
             quals->count++;
         } else if (*p == '|' || *p == ';') {
-            if (*argc >= WCL_MAX_ARGS) return false;
+            if (*argc >= WCL_MAX_ARGS) { FreeParsedArgs(argc, argv); return false; }
             char op[3] = {0};
             op[0] = *p++;
             if (op[0] == '|' && *p == '|') {
                 op[1] = *p++;
             }
             argv[*argc] = _strdup(op);
-            if (!argv[*argc]) return false;
+            if (!argv[*argc]) { FreeParsedArgs(argc, argv); return false; }
             (*argc)++;
         } else if (*p == '&' && *(p + 1) == '&') {
-            if (*argc >= WCL_MAX_ARGS) return false;
+            if (*argc >= WCL_MAX_ARGS) { FreeParsedArgs(argc, argv); return false; }
             argv[*argc] = _strdup("&&");
-            if (!argv[*argc]) return false;
+            if (!argv[*argc]) { FreeParsedArgs(argc, argv); return false; }
             (*argc)++;
             p += 2;
         } else {
-            if (*argc >= WCL_MAX_ARGS) return false;
+            if (*argc >= WCL_MAX_ARGS) { FreeParsedArgs(argc, argv); return false; }
             char arg_tok[MAX_PATH];
             int aidx = 0;
-            bool in_url = (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0 || _strnicmp(p, "ftp://", 6) == 0);
+            /* Detect any unquoted URI scheme://... (http://, https://, ftp://, s3://, az://, etc.)
+             * Also allow schemeless host/path URLs (e.g. ascii.live/earth, localhost:8080/api) for CURL/WGET. */
+            bool in_url = false;
+            {
+                const char *sp = p;
+                if (isalpha((unsigned char)*sp)) {
+                    while (*sp && (isalnum((unsigned char)*sp) || *sp == '+' || *sp == '-' || *sp == '.')) sp++;
+                    if (sp[0] == ':' && sp[1] == '/' && sp[2] == '/') in_url = true;
+                }
+                if (!in_url && *argc >= 1 && argv[0] && *p != '/' &&
+                    (_stricmp(argv[0], "CURL") == 0 || _stricmp(argv[0], "WGET") == 0)) {
+                    const char *up = p;
+                    while (*up && !isspace((unsigned char)*up) && *up != '|' && *up != ';') {
+                        if (*up == '/') { in_url = true; break; }
+                        up++;
+                    }
+                }
+            }
             if (*p == '"') {
                 p++;
                 while (*p && *p != '"' && aidx < MAX_PATH - 1) {
                     arg_tok[aidx++] = *p++;
                 }
-                if (*p != '"') return false;
+                if (*p != '"') { FreeParsedArgs(argc, argv); return false; }
                 p++;
-            } else if (in_url) {
+            } else if (in_url || is_unix_path) {
                 while (*p && !isspace((unsigned char)*p) && aidx < MAX_PATH - 1) {
                     arg_tok[aidx++] = *p++;
                 }
@@ -138,11 +179,11 @@ bool ParseCommandLine(char *line, int *argc, char **argv, QualifierList *quals) 
                 while (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '|' && *p != ';' && aidx < MAX_PATH - 1) {
                     arg_tok[aidx++] = *p++;
                 }
-                if (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '|' && *p != ';') return false;
+                if (*p && !isspace((unsigned char)*p) && *p != '/' && *p != '|' && *p != ';') { FreeParsedArgs(argc, argv); return false; }
             }
             arg_tok[aidx] = '\0';
             argv[*argc] = _strdup(arg_tok);
-            if (!argv[*argc]) return false;
+            if (!argv[*argc]) { FreeParsedArgs(argc, argv); return false; }
             (*argc)++;
         }
         while (*p && isspace((unsigned char)*p)) p++;

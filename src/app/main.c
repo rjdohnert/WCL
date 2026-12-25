@@ -10,6 +10,13 @@
 #include "../platform/windows/scheduler.h"
 #include "../platform/windows/volume_operations.h"
 #include "../commands/dcl_extended.h"
+#include "../commands/cloud.h"
+#include "../commands/devtools.h"
+#include "../commands/monitor.h"
+#include "../commands/modules.h"
+#include "../commands/daily.h"
+#include "../commands/trace.h"
+#include "../commands/openvms_modern.h"
 #include "../editor/iris.h"
 #include "../core/history.h"
 
@@ -31,6 +38,13 @@ int main(int argc, char **argv) {
     RegisterFileChannelCommands(&registry);
     RegisterVolumeCommands(&registry);
     RegisterDclExtendedCommands(&registry);
+    RegisterCloudCommands(&registry);
+    RegisterDevToolsCommands(&registry);
+    RegisterMonitorCommand(&registry);
+    RegisterModuleCommand(&registry);
+    RegisterDailyCommands(&registry);
+    RegisterTraceCommands(&registry);
+    RegisterOpenVmsModernCommands(&registry);
     RegisterIrisCommand(&registry);
 
     if (argc > 1) {
@@ -46,6 +60,7 @@ int main(int argc, char **argv) {
 
     /* Initialize user configuration (wcl.ini) and history (.wcl_history) */
     History_Init(&ctx, &registry);
+    AutoLoadUserModules(&ctx, &registry);
 
     /* Welcome Banner */
     printf("\n  Windows Command Language Shell\n");

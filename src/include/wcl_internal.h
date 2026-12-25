@@ -43,8 +43,9 @@
 #define WCL_MAX_SEARCH_STREAMS 8
 #define WCL_MAX_SCRIPT_LINES 4096
 #define WCL_MAX_SCRIPT_DEPTH 8
+#define WCL_MAX_COMMANDS    256
 #define WCL_BLOCK_SIZE      512
-#define WCL_VERSION         "9.2-2026"
+#define WCL_VERSION         "9.5-2026"
 
 /* Forward Declarations */
 typedef struct IObject IObject;
@@ -82,12 +83,26 @@ struct QualifierList {
     const char* (*GetQualifierValue)(QualifierList *self, const char *name);
 };
 
+typedef enum QualFlags {
+    QFLAG_NONE         = 0,
+    QFLAG_TAKES_VALUE  = 1 << 0,
+    QFLAG_REQUIRES_VAL = 1 << 1,
+    QFLAG_NEGATABLE    = 1 << 2
+} QualFlags;
+
+typedef struct QualifierSpec {
+    const char *name;
+    unsigned int flags;
+} QualifierSpec;
+
 typedef struct ICommandVTable {
     IObjectVTable base;
     int (*Execute)(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
     const char* (*GetVerb)(ICommand *self);
     const char* (*GetSummary)(ICommand *self);
     const char* (*GetHelpTopic)(ICommand *self);
+    const QualifierSpec *qualifiers;
+    size_t qualifier_count;
 } ICommandVTable;
 
 struct ICommand {
@@ -156,6 +171,12 @@ typedef struct ExecutionContext {
     bool procedure_exit_requested;
     bool verify_procedure;
     bool verify_image;
+    char last_severity;
+    char pending_branch_label[64];
+    char user_sys_output[MAX_PATH];
+    char user_sys_error[MAX_PATH];
+    char user_sys_input[MAX_PATH];
+    bool ctrl_y_requested;
     HANDLE hConsoleOut;
     HANDLE hConsoleIn;
     WORD default_text_attr;
@@ -171,7 +192,7 @@ typedef struct ExecutionContext {
 } ExecutionContext;
 
 struct CommandRegistry {
-    ICommand *commands[128];
+    ICommand *commands[WCL_MAX_COMMANDS];
     int count;
 
     void (*Register)(struct CommandRegistry *self, ICommand *cmd);
@@ -194,5 +215,27 @@ struct CommandRegistry {
 #include "../core/parser_conditions.h"
 #include "../scripting/procedure.h"
 #include "../core/execution.h"
+
+/* Accepts decimal PID (e.g. 7016), 0x-prefixed hex (0x1B68), or
+ * OpenVMS 8-digit hex PID copied from SHOW SYSTEM / MONITOR (00001B68, 00001748). */
+static inline bool ParseWclPid(const char *text, DWORD *out_pid) {
+    if (!text || !text[0] || !out_pid) return false;
+    bool has_hex_alpha = false;
+    size_t len = 0;
+    for (const char *p = text; *p; ++p, ++len) {
+        if ((*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) has_hex_alpha = true;
+        else if (!(*p >= '0' && *p <= '9') && !((len == 1) && (*p == 'x' || *p == 'X') && text[0] == '0'))
+            return false;
+    }
+    int base = 10;
+    if (len > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) base = 16;
+    else if (has_hex_alpha) base = 16;
+    else if (len == 8 && text[0] == '0' && text[1] == '0') base = 16;
+    char *end = NULL;
+    unsigned long v = strtoul(text, &end, base);
+    if (!end || *end != '\0' || v == 0 || v > MAXDWORD) return false;
+    *out_pid = (DWORD)v;
+    return true;
+}
 
 #endif /* WCL_INTERNAL_H */

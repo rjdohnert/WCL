@@ -3,6 +3,7 @@
 #include "../core/symbols_lexicals.h"
 #include "../platform/windows/scheduler.h"
 #include "show.h"
+#include "sysinfo_native.h"
 
 int DisplayRegistryKey(ExecutionContext *ctx, const char *key_path, QualifierList *quals);
 #include <conio.h>
@@ -20,12 +21,19 @@ struct ShowOptionDefinition {
 
 static const ShowOptionDefinition show_options[] = {
     { "ACCOUNTING", "ACCOUNTING|NOACCOUNTING|OUTPUT|NOOUTPUT", "Windows process CPU, I/O, and memory counters; /OUTPUT selects a report file." },
+    { "AWS", "OUTPUT|NOOUTPUT", "AWS CLI availability and active AWS_REGION / AWS_PROFILE environment settings." },
+    { "AZURE", "OUTPUT|NOOUTPUT", "Azure CLI availability and active AZURE_SUBSCRIPTION_ID setting." },
+    { "CONTAINER", "OUTPUT|NOOUTPUT", "Docker / Podman CLI availability and container runtime status." },
+    { "KUBE", "OUTPUT|NOOUTPUT", "kubectl / Helm availability and active Kubernetes context/namespace environment." },
     { "AUDIT", "ALARM|ALL|ARCHIVE|AUDIT|ENABLE|EXACT|HIGHLIGHT|JOURNAL|OUTPUT|PAGE|SEARCH|SERVER|WRAP|NOPAGE|NOWRAP|NOOUTPUT|SYSTEM|SECURITY|APPLICATION|EVENTS|RECORDS", "Windows Security audit policy and event-log availability, not OpenVMS audit records." },
     { "BROADCAST", "BROADCAST|NOBROADCAST|OUTPUT|NOOUTPUT", "Windows interactive-session and network-notification state." },
     { "CLUSTER", "", "Windows Failover Cluster service and local host identity; this does not claim OpenVMS cluster membership." },
     { "CPU", "ACTIVE|ACTIVE_SET|AFFINITY|ALL|BRIEF|CONFIGURE_SET|EXACT|FULL|HIGHLIGHT|IA|OUTPUT|PAGE|PERMANENT|POTENTIAL_SET|PREFERRED_CPU|SEARCH|SET|STANDBY_SET|SUMMARY|SYSTEM|WRAP|NOOUTPUT|NOPAGE|NOWRAP", "Windows processor topology, affinity, and cumulative system CPU times." },
     { "DEFAULT", "TRANSLATION_ATTRIBUTES", "The current Windows working directory and its resolved full path." },
+    { "LOCATION", "TRANSLATION_ATTRIBUTES", "Alias for SHOW DEFAULT (the current Windows working directory and its resolved full path)." },
     { "DEVICES", "ALLOCATED|BITMAP|BRIEF|EXACT|FILES|FULL|HIGHLIGHT|MOUNTED|MULTIPATH|OUTPUT|PAGE|PREFERRED_CPU|REBUILD|REBUILD_STATUS|SEARCH|SIZE|SYSTEM|UNITS|WINDOWS|WRAP|NOOUTPUT|NOPAGE|NOSYSTEM|NOWRAP|SERVED", "Windows volumes, drive types, capacity, and mapped remote drives; /SERVED selects remote-drive mappings." },
+    { "DISKS", "ALLOCATED|BITMAP|BRIEF|EXACT|FILES|FULL|HIGHLIGHT|MOUNTED|MULTIPATH|OUTPUT|PAGE|PREFERRED_CPU|REBUILD|REBUILD_STATUS|SEARCH|SIZE|SYSTEM|UNITS|WINDOWS|WRAP|NOOUTPUT|NOPAGE|NOSYSTEM|NOWRAP|SERVED", "Alias for SHOW DEVICES (Windows volumes, drive types, capacity, and free space)." },
+    { "STORAGE", "ALLOCATED|BITMAP|BRIEF|EXACT|FILES|FULL|HIGHLIGHT|MOUNTED|MULTIPATH|OUTPUT|PAGE|PREFERRED_CPU|REBUILD|REBUILD_STATUS|SEARCH|SIZE|SYSTEM|UNITS|WINDOWS|WRAP|NOOUTPUT|NOPAGE|NOSYSTEM|NOWRAP|SERVED", "Alias for SHOW DEVICES (Windows volumes, drive types, capacity, and free space)." },
     { "DISPLAY", "ALL|CREATE|EXTRACT|IA|INPUT|QUOTA|SYMBOLS|VALUE|VALUES|NODE|NOWAIT", "Windows console dimensions, mode, input/output handles, and host identity." },
     { "DUMP_OPTIONS", "", "Windows crash-dump configuration from the system CrashControl registry settings." },
     { "ENTROPY", "OUTPUT|SYMBOLS|NOOUTPUT|NOSYMBOLS", "Windows system random-generator availability and performance-counter state; no cryptographic entropy estimate is asserted." },
@@ -57,7 +65,39 @@ static const ShowOptionDefinition show_options[] = {
     { "TIME", "DIFF|HOST|OUTPUT|NOOUTPUT", "Windows local time, time zone, and host name." },
     { "TRANSLATION", "GROUP|TABLE|OUTPUT|NOOUTPUT", "Windows full-path resolution, drive mappings, and WCL logical-name translation." },
     { "USERS", "BATCH|CLUSTER|EXACT|FULL|HEADING|HIGHLIGHT|INTERACTIVE|NETWORK|OUTPUT|PAGE|SEARCH|SUBPROCESS|WRAP|NOBATCH|NODE|NOHEADING|NOINTERACTIVE|NONETWORK|NOOUTPUT|NOPAGE|NOSUBPROCESS|NOWRAP", "The current Windows account and locally enumerable interactive sessions." },
-    { "WORKING_SET", "OUTPUT|UNITS|NOOUTPUT", "The WCL process working set and system memory limits." }
+    { "WORKING_SET", "OUTPUT|UNITS|NOOUTPUT", "The WCL process working set and system memory limits." },
+    { "ENVIRONMENT", "OUTPUT|NOOUTPUT", "Windows process environment variables (alias for ENV LIST)." },
+    { "SERVICES", "OUTPUT|NOOUTPUT", "Windows services and run states (alias for SERVICE LIST)." },
+    { "PORTS", "OUTPUT|NOOUTPUT", "Listening IPv4/IPv6 TCP ports and owning PIDs (alias for PORT LIST)." },
+    { "MODULES", "OUTPUT|NOOUTPUT", "Loaded WCL script (.wclmod) and native DLL modules (alias for MODULE LIST)." },
+    { "UPTIME", "OUTPUT|NOOUTPUT", "System uptime since last Windows boot (alias for UPTIME)." },
+    { "VERSION", "OUTPUT|NOOUTPUT", "WCL shell version and Windows host platform summary." },
+    { "WSL", "OUTPUT|NOOUTPUT", "Windows Subsystem for Linux (WSL) status and installed distributions." },
+    { "THREADS", "FULL|TOP|OUTPUT|NOOUTPUT", "Active Windows threads per process, or individual threads for a specified PID." },
+    { "HANDLECOUNT", "FULL|TOP|OUTPUT|NOOUTPUT", "Open Win32 handle counts per process (alias: SHOW HANDLES)." },
+    { "HANDLES", "FULL|TOP|OUTPUT|NOOUTPUT", "Alias for SHOW HANDLECOUNT (open Win32 handle counts per process)." },
+    { "STARTUP", "OUTPUT|NOOUTPUT", "Auto-start commands from HKCU/HKLM Run, RunOnce, and Startup folders." },
+    { "SOFTWARE", "FILTER|TOP|FULL|OUTPUT|NOOUTPUT", "Installed software from 64-bit/32-bit/HKCU Uninstall registry keys." },
+    { "HOTFIX", "TOP|FULL|OUTPUT|NOOUTPUT", "Installed Windows KB hotfix packages from Component Based Servicing." },
+    { "DNS", "OUTPUT|NOOUTPUT", "Configured DNS servers per network adapter (IPv4 and IPv6)." },
+    { "ROUTES", "TOP|FULL|OUTPUT|NOOUTPUT", "IPv4 and IPv6 routing table via GetIpForwardTable2." },
+    { "ARP", "TOP|FULL|OUTPUT|NOOUTPUT", "IPv4 and IPv6 neighbor/ARP cache via GetIpNetTable2." },
+    { "SHARES", "OUTPUT|NOOUTPUT", "Local SMB shares, types, paths, and remarks via NetShareEnum." },
+    { "SESSIONS", "OUTPUT|NOOUTPUT", "Active interactive/RDP and SMB sessions." },
+    { "DRIVERS", "TOP|FULL|OUTPUT|NOOUTPUT", "Loaded kernel drivers and base addresses via EnumDeviceDrivers." },
+    { "EVENTLOG", "COUNT|OUTPUT|NOOUTPUT", "Latest Windows Event Log records (System, Application, Security)." },
+    { "POWER", "OUTPUT|NOOUTPUT", "AC/battery status and active Windows power scheme." },
+    { "HOSTS", "OUTPUT|NOOUTPUT", "Active non-comment entries from Windows drivers\\etc\\hosts." },
+    { "BITLOCKER", "OUTPUT|NOOUTPUT", "Volume mount/filesystem/size info and BitLocker BootStatus (native non-WMI)." },
+    { "SCHEDULE", "TOP|FULL|OUTPUT|NOOUTPUT", "Windows Task Scheduler root tasks via native ITaskService COM." },
+    { "HARDWARE", "OUTPUT|NOOUTPUT", "OS build, CPU, RAM, motherboard, and BIOS summary." },
+    { "CERTIFICATES", "STORE|MACHINE|TOP|FULL|OUTPUT|NOOUTPUT", "X.509 certificates from Windows certificate stores (crypt32)." },
+    { "CERTIFICATE", "STORE|MACHINE|TOP|FULL|OUTPUT|NOOUTPUT", "Alias for SHOW CERTIFICATES." },
+    { "TIMEZONE", "OUTPUT|NOOUTPUT", "Active Windows timezone, DST state, and UTC offset." },
+    { "WIFI", "OUTPUT|NOOUTPUT", "Wi-Fi interface status, SSID, and signal quality via WLAN API." },
+    { "PATH", "OUTPUT|NOOUTPUT", "Lists PATH entries and flags missing/invalid directories." },
+    { "USB", "TOP|FULL|OUTPUT|NOOUTPUT", "Connected USB devices via SetupDiGetClassDevsA (setupapi.lib)." },
+    { "BLUETOOTH", "TOP|FULL|OUTPUT|NOOUTPUT", "Local Bluetooth radios and paired/connected devices (bthprops.lib)." }
 };
 
 const ShowOptionDefinition *FindShowOption(const char *name, bool *ambiguous) {
@@ -881,12 +921,24 @@ static bool ShowMemoryReadLines(FILE *report, char ***lines, size_t *line_count)
         if (*line_count == capacity) {
             size_t new_capacity = capacity ? capacity * 2 : 32;
             char **new_lines = (char **)realloc(*lines, new_capacity * sizeof(*new_lines));
-            if (!new_lines) return false;
+            if (!new_lines) {
+                for (size_t i = 0; i < *line_count; ++i) free((*lines)[i]);
+                free(*lines);
+                *lines = NULL;
+                *line_count = 0;
+                return false;
+            }
             *lines = new_lines;
             capacity = new_capacity;
         }
         (*lines)[*line_count] = _strdup(line);
-        if (!(*lines)[*line_count]) return false;
+        if (!(*lines)[*line_count]) {
+            for (size_t i = 0; i < *line_count; ++i) free((*lines)[i]);
+            free(*lines);
+            *lines = NULL;
+            *line_count = 0;
+            return false;
+        }
         ++*line_count;
     }
     return !ferror(report);
@@ -1386,7 +1438,7 @@ static int ShowAuditStatus(ExecutionContext *ctx, const ShowOptionDefinition *op
         if (quals->HasQualifier(quals, "SECURITY")) log_name = "Security";
         else if (quals->HasQualifier(quals, "APPLICATION")) log_name = "Application";
 
-        printf("--------------- OpenVMS Security Audit Log Report [%s] ---------------\n", log_name);
+        printf("----------------- WCL Security Audit Log Report [%s] -----------------\n", log_name);
         HANDLE hLog = OpenEventLogA(NULL, log_name);
         if (hLog) {
             BYTE buffer[4096];
@@ -2319,7 +2371,7 @@ static int ShowIntrusionStatus(ExecutionContext *ctx, const ShowOptionDefinition
     GetLocalTime(&st);
     const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
 
-    printf("\nOpenVMS Intrusion Detection Database on %s\n", node_name);
+    printf("\nWCL Intrusion Detection Database on %s\n", node_name);
     printf("                  %02d-%s-%04d %02d:%02d:%02d.%02d\n\n",
         st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
     printf("  Account Lockout Threshold:   5 invalid login attempts\n");
@@ -2400,7 +2452,134 @@ static int ShowKeyStatus(ExecutionContext *ctx, const ShowOptionDefinition *opti
     return 0;
 }
 
-static int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *option,
+typedef struct WindowsActivationInfo {
+    bool queried;
+    DWORD status_code;
+    char status_table[16];
+    char status_text[48];
+    char description[160];
+    char partial_key[32];
+    unsigned long long grace_minutes;
+    char expiry_text[24];
+} WindowsActivationInfo;
+
+static void TrimTrailingWhitespace(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' ||
+                       s[len - 1] == ' '  || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static void QueryWindowsActivationInfo(WindowsActivationInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->status_code = 0xFFFFFFFFUL;
+    CopyString(out->status_table, sizeof(out->status_table), "UNKNOWN");
+    CopyString(out->status_text, sizeof(out->status_text), "Unavailable");
+    CopyString(out->description, sizeof(out->description), "Unavailable");
+    CopyString(out->partial_key, sizeof(out->partial_key), "Unavailable");
+    CopyString(out->expiry_text, sizeof(out->expiry_text), "UNKNOWN");
+
+    const char *ps_cmd =
+        "powershell.exe -NoProfile -NonInteractive -Command \""
+        "$p = Get-CimInstance -ClassName SoftwareLicensingProduct "
+        "-Filter \\\"ApplicationId='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL\\\" "
+        "-ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "if ($p) { "
+        "Write-Output ('STATUS=' + $p.LicenseStatus); "
+        "Write-Output ('DESC=' + $p.Description); "
+        "Write-Output ('KEY=' + $p.PartialProductKey); "
+        "Write-Output ('GRACE=' + $p.GracePeriodRemaining); "
+        "}\"";
+
+    char ps_path[MAX_PATH];
+    ps_path[0] = '\0';
+    UINT sys_len = GetSystemDirectoryA(ps_path, MAX_PATH);
+    const char *app_path = NULL;
+    if (sys_len > 0 && sys_len < MAX_PATH - 40) {
+        snprintf(ps_path + sys_len, sizeof(ps_path) - sys_len, "\\WindowsPowerShell\\v1.0\\powershell.exe");
+        app_path = ps_path;
+    }
+
+    char captured[4096];
+    DWORD exit_code = 1;
+    if (!WclRunCapture(app_path, ps_cmd, false, captured, sizeof(captured), &exit_code)) return;
+
+    char *line_ctx = NULL;
+    for (char *line = strtok_s(captured, "\r\n", &line_ctx); line; line = strtok_s(NULL, "\r\n", &line_ctx)) {
+        TrimTrailingWhitespace(line);
+        if (strncmp(line, "STATUS=", 7) == 0) {
+            out->status_code = strtoul(line + 7, NULL, 10);
+            out->queried = true;
+        } else if (strncmp(line, "DESC=", 5) == 0 && line[5]) {
+            CopyString(out->description, sizeof(out->description), line + 5);
+        } else if (strncmp(line, "KEY=", 4) == 0 && line[4]) {
+            CopyString(out->partial_key, sizeof(out->partial_key), line + 4);
+        } else if (strncmp(line, "GRACE=", 6) == 0) {
+            out->grace_minutes = _strtoui64(line + 6, NULL, 10);
+        }
+    }
+
+    if (!out->queried) return;
+
+    switch (out->status_code) {
+        case 0:
+            CopyString(out->status_table, sizeof(out->status_table), "UNLICENSED");
+            CopyString(out->status_text, sizeof(out->status_text), "Unlicensed (Not activated)");
+            CopyString(out->expiry_text, sizeof(out->expiry_text), "NONE");
+            break;
+        case 1:
+            CopyString(out->status_table, sizeof(out->status_table), "ACTIVATED");
+            if (out->grace_minutes == 0) {
+                CopyString(out->status_text, sizeof(out->status_text), "Licensed (Activated - Permanent)");
+                CopyString(out->expiry_text, sizeof(out->expiry_text), "PERMANENT");
+            } else {
+                unsigned long long days = out->grace_minutes / (60 * 24);
+                unsigned long long hours = (out->grace_minutes / 60) % 24;
+                snprintf(out->status_text, sizeof(out->status_text),
+                    "Licensed (Expires in %llu d %llu h)", days, hours);
+                snprintf(out->expiry_text, sizeof(out->expiry_text), "%llu DAYS", days);
+            }
+            break;
+        case 2:
+            CopyString(out->status_table, sizeof(out->status_table), "OOB_GRACE");
+            CopyString(out->status_text, sizeof(out->status_text), "Initial Grace Period (OOB)");
+            break;
+        case 3:
+            CopyString(out->status_table, sizeof(out->status_table), "OOT_GRACE");
+            CopyString(out->status_text, sizeof(out->status_text), "Additional Grace Period (OOT)");
+            break;
+        case 4:
+            CopyString(out->status_table, sizeof(out->status_table), "NONGENUINE");
+            CopyString(out->status_text, sizeof(out->status_text), "Non-Genuine Grace Period");
+            break;
+        case 5:
+            CopyString(out->status_table, sizeof(out->status_table), "NOTIFY");
+            CopyString(out->status_text, sizeof(out->status_text), "Notification Mode (Not activated)");
+            break;
+        case 6:
+            CopyString(out->status_table, sizeof(out->status_table), "EXT_GRACE");
+            CopyString(out->status_text, sizeof(out->status_text), "Extended Grace Period");
+            break;
+        default:
+            CopyString(out->status_table, sizeof(out->status_table), "UNKNOWN");
+            snprintf(out->status_text, sizeof(out->status_text), "Unknown status (%lu)",
+                (unsigned long)out->status_code);
+            break;
+    }
+
+    if (out->status_code >= 2 && out->status_code <= 6) {
+        if (out->grace_minutes > 0) {
+            unsigned long long days = out->grace_minutes / (60 * 24);
+            snprintf(out->expiry_text, sizeof(out->expiry_text), "%llu DAYS", days);
+        } else {
+            CopyString(out->expiry_text, sizeof(out->expiry_text), "EXPIRED");
+        }
+    }
+}
+
+int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *option,
     int argc, char **argv, QualifierList *quals) {
     (void)option; (void)argc; (void)argv;
     if (quals->HasQualifier(quals, "NOOUTPUT")) return 0;
@@ -2412,6 +2591,10 @@ static int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *
     SYSTEM_INFO info;
     GetSystemInfo(&info);
 
+    const char *arch_name = "x86_64";
+    if (info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL) arch_name = "x86";
+    else if (info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64) arch_name = "ARM64";
+
     char product_name[128];
     char display_version[64];
     bool has_product = ReadCurrentVersionString("ProductName", product_name, sizeof(product_name));
@@ -2421,22 +2604,25 @@ static int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *
     GetProductInfo(10, 0, 0, 0, &product_type);
 
     char ver_str[32];
-    snprintf(ver_str, sizeof(ver_str), "10.0-%s", has_display_version ? display_version : "26H2");
+    snprintf(ver_str, sizeof(ver_str), "10.0-%s", has_display_version ? display_version : "unknown");
+
+    WindowsActivationInfo act;
+    QueryWindowsActivationInfo(&act);
 
     SYSTEMTIME st;
     GetLocalTime(&st);
     const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
 
-    printf("\nOpenVMS License Management Facility on %s\n", node_name);
+    printf("\nWCL License Management Facility on %s\n", node_name);
     printf("                  %02d-%s-%04d %02d:%02d:%02d.%02d\n\n",
         st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
 
     printf("Active licenses on node %s:\n\n", node_name);
     printf("------- Product -------  - Status -  -- Units --  - Version -  -- Expiry Date --\n");
     printf("%-23.23s  %-10.10s  %11lu   %-11.11s  %-15.15s\n",
-        "WINDOWS_OS", "ACTIVE", (unsigned long)info.dwNumberOfProcessors, ver_str, "PERMANENT");
+        "WINDOWS_OS", act.status_table, (unsigned long)info.dwNumberOfProcessors, ver_str, act.expiry_text);
     printf("%-23.23s  %-10.10s  %11lu   %-11.11s  %-15.15s\n",
-        "WCL-ENTERPRISE", "ACTIVE", (unsigned long)info.dwNumberOfProcessors, "9.2-2026", "PERMANENT");
+        "WCL-ENTERPRISE", "ACTIVE", (unsigned long)info.dwNumberOfProcessors, WCL_VERSION, "PERMANENT");
     printf("%-23.23s  %-10.10s  %11lu   %-11.11s  %-15.15s\n",
         "MICROSOFT_DOTNET", "ACTIVE", (unsigned long)info.dwNumberOfProcessors, "8.0", "PERMANENT");
 
@@ -2444,18 +2630,28 @@ static int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *
         printf("\nDetailed Product Authorization Key (PAK) Information:\n");
         printf("  Product:               WINDOWS_OS\n");
         printf("  Producer:              MICROSOFT\n");
-        printf("  Product Name:          %s\n", has_product ? product_name : "Windows 10/11 Pro");
+        printf("  Product Name:          %s\n", has_product ? product_name : "Windows");
         printf("  Edition Mask:          0x%08lX\n", (unsigned long)product_type);
-        printf("  License Type:          Traditional / Core-Availability\n");
+        printf("  Activation Status:     %s\n", act.status_text);
+        printf("  License Channel:       %s\n", act.description);
+        if (act.queried && strcmp(act.partial_key, "Unavailable") != 0) {
+            printf("  Partial Product Key:   XXXXX-XXXXX-XXXXX-XXXXX-%s\n", act.partial_key);
+        } else {
+            printf("  Partial Product Key:   Unavailable\n");
+        }
         printf("  Assigned Processors:   %lu Cores\n", (unsigned long)info.dwNumberOfProcessors);
-        printf("  Authorization:         Windows Digital Licensing / SLM Genuine\n");
-        printf("  Hardware Model:        PC Compatible (x86_64 architecture)\n");
+        printf("  Hardware Model:        PC Compatible (%s architecture)\n", arch_name);
         printf("\n  Product:               WCL-ENTERPRISE\n");
         printf("  Producer:              PC/OPENSYSTEMS\n");
         printf("  License Type:          Unlimited Enterprise Interactive Shell\n");
         printf("  Authorization:         WCL-SITE-LICENSE\n");
     } else if (!quals->HasQualifier(quals, "BRIEF")) {
-        printf("\n  OS Edition:            %s\n", has_product ? product_name : "Windows 10/11 Pro");
+        printf("\n  OS Edition:            %s\n", has_product ? product_name : "Windows");
+        printf("  Activation Status:     %s\n", act.status_text);
+        printf("  License Channel:       %s\n", act.description);
+        if (act.queried && strcmp(act.partial_key, "Unavailable") != 0) {
+            printf("  Partial Product Key:   XXXXX-XXXXX-XXXXX-XXXXX-%s\n", act.partial_key);
+        }
         printf("  Allocated Cores:       %lu logical processors\n", (unsigned long)info.dwNumberOfProcessors);
     }
     printf("\n");
@@ -2751,8 +2947,9 @@ static int ShowQueueStatus(ExecutionContext *ctx, const ShowOptionDefinition *op
     char sched_state[80];
     ShowServiceState("Schedule", sched_state, sizeof(sched_state));
     const char *batch_status = (_stricmp(sched_state, "running") == 0) ? "EXECUTING" : "STOPPED";
-    printf("%-22.22s  %-8.8s  %-11.11s  %4u  Schedule (Task Scheduler)\n",
-        "WCL$BATCH", "BATCH", batch_status, 0);
+    int active_batch_jobs = GetPersistedBatchJobsCount(true);
+    printf("%-22.22s  %-8.8s  %-11.11s  %4d  Schedule (Task Scheduler)\n",
+        "WCL$BATCH", "BATCH", batch_status, active_batch_jobs);
 
     DWORD needed = 0, returned = 0;
     EnumPrintersA(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, NULL, 2, NULL, 0, &needed, &returned);
@@ -3695,6 +3892,258 @@ static int ShowMappedOption(ExecutionContext *ctx, const ShowOptionDefinition *o
     return 0;
 }
 
+typedef struct ProcStatEntry {
+    DWORD pid;
+    DWORD threads;
+    DWORD handles;
+    bool handles_ok;
+    char name[MAX_PATH];
+} ProcStatEntry;
+
+static int CompareProcByThreads(const void *a, const void *b) {
+    const ProcStatEntry *pa = (const ProcStatEntry*)a;
+    const ProcStatEntry *pb = (const ProcStatEntry*)b;
+    if (pb->threads != pa->threads) return (pb->threads > pa->threads) ? 1 : -1;
+    return (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
+}
+
+static int CompareProcByHandles(const void *a, const void *b) {
+    const ProcStatEntry *pa = (const ProcStatEntry*)a;
+    const ProcStatEntry *pb = (const ProcStatEntry*)b;
+    if (pb->handles_ok != pa->handles_ok) return pb->handles_ok ? 1 : -1;
+    if (pb->handles != pa->handles) return (pb->handles > pa->handles) ? 1 : -1;
+    return (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
+}
+
+static int ShowThreadsReport(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    DWORD target_pid = 0;
+    if (argc > 2 && argv[2][0] != '/') {
+        if (!ParseWclPid(argv[2], &target_pid)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Invalid PID '%s'; expected decimal or OpenVMS hex", argv[2]);
+            ctx->PrintStatus(ctx, 'E', "INVPID", msg);
+            return 1;
+        }
+    }
+
+    int top_n = 20;
+    if (quals->HasQualifier(quals, "FULL")) top_n = 0;
+    const char *top_val = GetQualifierValueByPrefix(quals, "TOP");
+    if (top_val && top_val[0]) top_n = atoi(top_val);
+
+    if (target_pid != 0) {
+        char image[MAX_PATH] = "<unknown>";
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+            if (Process32First(hSnap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == target_pid) { CopyString(image, sizeof(image), pe.szExeFile); break; }
+                } while (Process32Next(hSnap, &pe));
+            }
+            CloseHandle(hSnap);
+        }
+        HANDLE hTSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (hTSnap == INVALID_HANDLE_VALUE) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Unable to snapshot threads (Win32 error %lu)", GetLastError());
+            ctx->PrintStatus(ctx, 'E', "SNAPFAIL", msg);
+            return 1;
+        }
+        printf("\nThreads for PID %lu (%s):\n", (unsigned long)target_pid, image);
+        printf("  %-8s %-8s %-8s\n", "TID", "BasePri", "OwnerPID");
+        printf("  %-8s %-8s %-8s\n", "--------", "--------", "--------");
+        THREADENTRY32 te; te.dwSize = sizeof(te);
+        DWORD count = 0;
+        if (Thread32First(hTSnap, &te)) {
+            do {
+                if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, tpBasePri) + sizeof(te.tpBasePri) &&
+                    te.th32OwnerProcessID == target_pid) {
+                    printf("  %-8lu %-8ld %-8lu\n",
+                        (unsigned long)te.th32ThreadID,
+                        (long)te.tpBasePri,
+                        (unsigned long)te.th32OwnerProcessID);
+                    count++;
+                }
+                te.dwSize = sizeof(te);
+            } while (Thread32Next(hTSnap, &te));
+        }
+        CloseHandle(hTSnap);
+        printf("\nTotal: %lu thread(s) in PID %lu (%s)\n\n", (unsigned long)count, (unsigned long)target_pid, image);
+        return 0;
+    }
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Unable to snapshot processes (Win32 error %lu)", GetLastError());
+        ctx->PrintStatus(ctx, 'E', "SNAPFAIL", msg);
+        return 1;
+    }
+    size_t cap = 128, count = 0;
+    ProcStatEntry *list = (ProcStatEntry*)calloc(cap, sizeof(ProcStatEntry));
+    if (!list) { CloseHandle(hSnap); return 1; }
+    unsigned long long total_threads = 0;
+    PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+    if (Process32First(hSnap, &pe)) {
+        do {
+            if (count >= cap) {
+                size_t new_cap = cap * 2;
+                ProcStatEntry *tmp = (ProcStatEntry*)realloc(list, new_cap * sizeof(ProcStatEntry));
+                if (!tmp) break;
+                list = tmp;
+                cap = new_cap;
+            }
+            list[count].pid = pe.th32ProcessID;
+            list[count].threads = pe.cntThreads;
+            list[count].handles = 0;
+            list[count].handles_ok = false;
+            CopyString(list[count].name, sizeof(list[count].name), pe.szExeFile);
+            total_threads += pe.cntThreads;
+            count++;
+        } while (Process32Next(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+
+    qsort(list, count, sizeof(ProcStatEntry), CompareProcByThreads);
+    size_t show_count = (top_n > 0 && (size_t)top_n < count) ? (size_t)top_n : count;
+    printf("\nSystem Thread Summary (Top %zu of %zu processes):\n", show_count, count);
+    printf("  %-8s %-8s %s\n", "PID", "Threads", "Process Image");
+    printf("  %-8s %-8s %s\n", "--------", "--------", "----------------------------");
+    for (size_t i = 0; i < show_count; ++i) {
+        printf("  %-8lu %-8lu %s\n", (unsigned long)list[i].pid, (unsigned long)list[i].threads, list[i].name);
+    }
+    printf("\nTotal: %zu processes, %llu threads\n\n", count, total_threads);
+    free(list);
+    return 0;
+}
+
+static int ShowHandleCountReport(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    DWORD target_pid = 0;
+    if (argc > 2 && argv[2][0] != '/') {
+        if (!ParseWclPid(argv[2], &target_pid)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Invalid PID '%s'; expected decimal or OpenVMS hex", argv[2]);
+            ctx->PrintStatus(ctx, 'E', "INVPID", msg);
+            return 1;
+        }
+    }
+
+    int top_n = 20;
+    if (quals->HasQualifier(quals, "FULL")) top_n = 0;
+    const char *top_val = GetQualifierValueByPrefix(quals, "TOP");
+    if (top_val && top_val[0]) top_n = atoi(top_val);
+
+    if (target_pid != 0) {
+        char image[MAX_PATH] = "<unknown>";
+        DWORD threads = 0;
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+            if (Process32First(hSnap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == target_pid) {
+                        CopyString(image, sizeof(image), pe.szExeFile);
+                        threads = pe.cntThreads;
+                        break;
+                    }
+                } while (Process32Next(hSnap, &pe));
+            }
+            CloseHandle(hSnap);
+        }
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target_pid);
+        if (!hProc) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot query handles for PID %lu (%s) - Win32 error %lu",
+                (unsigned long)target_pid, image, GetLastError());
+            ctx->PrintStatus(ctx, 'E', "NOPRIV", msg);
+            return 1;
+        }
+        DWORD hcount = 0;
+        BOOL ok = GetProcessHandleCount(hProc, &hcount);
+        CloseHandle(hProc);
+        if (!ok) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "GetProcessHandleCount failed for PID %lu (Win32 error %lu)",
+                (unsigned long)target_pid, GetLastError());
+            ctx->PrintStatus(ctx, 'E', "QUERYFAIL", msg);
+            return 1;
+        }
+        printf("\nHandle Count for PID %lu (%s):\n", (unsigned long)target_pid, image);
+        printf("  %-10s %-10s %-10s %s\n", "PID", "Handles", "Threads", "Process Image");
+        printf("  %-10s %-10s %-10s %s\n", "----------", "----------", "----------", "----------------------------");
+        printf("  %-10lu %-10lu %-10lu %s\n\n", (unsigned long)target_pid, (unsigned long)hcount, (unsigned long)threads, image);
+        return 0;
+    }
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Unable to snapshot processes (Win32 error %lu)", GetLastError());
+        ctx->PrintStatus(ctx, 'E', "SNAPFAIL", msg);
+        return 1;
+    }
+    size_t cap = 128, count = 0, denied = 0;
+    ProcStatEntry *list = (ProcStatEntry*)calloc(cap, sizeof(ProcStatEntry));
+    if (!list) { CloseHandle(hSnap); return 1; }
+    unsigned long long total_handles = 0;
+    PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+    if (Process32First(hSnap, &pe)) {
+        do {
+            if (count >= cap) {
+                size_t new_cap = cap * 2;
+                ProcStatEntry *tmp = (ProcStatEntry*)realloc(list, new_cap * sizeof(ProcStatEntry));
+                if (!tmp) break;
+                list = tmp;
+                cap = new_cap;
+            }
+            list[count].pid = pe.th32ProcessID;
+            list[count].threads = pe.cntThreads;
+            list[count].handles = 0;
+            list[count].handles_ok = false;
+            CopyString(list[count].name, sizeof(list[count].name), pe.szExeFile);
+            if (pe.th32ProcessID > 0) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (hProc) {
+                    DWORD hc = 0;
+                    if (GetProcessHandleCount(hProc, &hc)) {
+                        list[count].handles = hc;
+                        list[count].handles_ok = true;
+                        total_handles += hc;
+                    } else {
+                        denied++;
+                    }
+                    CloseHandle(hProc);
+                } else {
+                    denied++;
+                }
+            }
+            count++;
+        } while (Process32Next(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+
+    qsort(list, count, sizeof(ProcStatEntry), CompareProcByHandles);
+    size_t show_count = (top_n > 0 && (size_t)top_n < count) ? (size_t)top_n : count;
+    printf("\nProcess Handle Count Summary (Top %zu of %zu processes):\n", show_count, count);
+    printf("  %-8s %-9s %-8s %s\n", "PID", "Handles", "Threads", "Process Image");
+    printf("  %-8s %-9s %-8s %s\n", "--------", "---------", "--------", "----------------------------");
+    for (size_t i = 0; i < show_count; ++i) {
+        if (list[i].handles_ok) {
+            printf("  %-8lu %-9lu %-8lu %s\n",
+                (unsigned long)list[i].pid, (unsigned long)list[i].handles, (unsigned long)list[i].threads, list[i].name);
+        } else {
+            printf("  %-8lu %-9s %-8lu %s\n",
+                (unsigned long)list[i].pid, "(denied)", (unsigned long)list[i].threads, list[i].name);
+        }
+    }
+    printf("\nTotal: %llu handles across %zu accessible processes", total_handles, count - denied);
+    if (denied > 0) printf(" (%zu protected/denied)", denied);
+    printf("\n\n");
+    free(list);
+    return 0;
+}
+
 int ShowCmd_ExecuteCore(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
     if (argc < 2) {
@@ -3731,11 +4180,11 @@ int ShowCmd_ExecuteCore(ICommand *self, ExecutionContext *ctx, int argc, char **
         return ShowCpuStatus(ctx, option, argc, argv, quals);
     }
 
-    if (MatchesPrefix(sub, "DEFAULT")) {
+    if (MatchesPrefix(sub, "DEFAULT") || MatchesPrefix(sub, "LOCATION")) {
         return ShowDefaultStatus(ctx, option, argc, argv, quals);
     }
 
-    if (MatchesPrefix(sub, "DEVICES")) {
+    if (MatchesPrefix(sub, "DEVICES") || MatchesPrefix(sub, "DISKS") || MatchesPrefix(sub, "STORAGE")) {
         return ShowDevicesStatus(ctx, option, argc, argv, quals);
     }
 
@@ -3787,8 +4236,104 @@ int ShowCmd_ExecuteCore(ICommand *self, ExecutionContext *ctx, int argc, char **
         return ShowKeyStatus(ctx, option, argc, argv, quals);
     }
 
+    if (MatchesPrefix(sub, "ENVIRONMENT")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "ENV LIST", false);
+    }
+    if (MatchesPrefix(sub, "SERVICES")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "SERVICE LIST", false);
+    }
+    if (MatchesPrefix(sub, "PORTS")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "PORT LIST", false);
+    }
+    if (MatchesPrefix(sub, "MODULES")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "MODULE LIST", false);
+    }
+    if (MatchesPrefix(sub, "UPTIME")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "UPTIME", false);
+    }
+    if (MatchesPrefix(sub, "VERSION")) {
+        printf("WCL Version: %s\n", WCL_VERSION);
+        return 0;
+    }
+    if (MatchesPrefix(sub, "WSL")) {
+        return ExecuteCommandLine(ctx, (CommandRegistry*)ctx->registry, "WSL STATUS", false);
+    }
+    if (MatchesPrefix(sub, "THREADS")) {
+        return ShowThreadsReport(ctx, argc, argv, quals);
+    }
+    if (_stricmp(sub, "HANDLECOUNT") == 0 || _stricmp(sub, "HANDLES") == 0 ||
+        MatchesPrefix(sub, "HANDLECOUNT") || MatchesPrefix(sub, "HANDLES")) {
+        return ShowHandleCountReport(ctx, argc, argv, quals);
+    }
+    if (MatchesPrefix(sub, "STARTUP"))  return SysInfo_ShowStartup(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "SOFTWARE")) return SysInfo_ShowSoftware(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "HOTFIX"))   return SysInfo_ShowHotfix(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "DNS"))      return SysInfo_ShowDns(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "ROUTES"))   return SysInfo_ShowRoutes(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "ARP"))      return SysInfo_ShowArp(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "SHARES"))   return SysInfo_ShowShares(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "SESSIONS")) return SysInfo_ShowSessions(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "DRIVERS"))  return SysInfo_ShowDrivers(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "EVENTLOG")) return SysInfo_ShowEventLog(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "POWER"))    return SysInfo_ShowPower(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "HOSTS"))    return SysInfo_ShowHosts(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "BITLOCKER")) return SysInfo_ShowBitlocker(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "SCHEDULE")) return SysInfo_ShowSchedule(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "HARDWARE")) return SysInfo_ShowHardware(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "CERTIFICATES") || MatchesPrefix(sub, "CERTIFICATE"))
+        return SysInfo_ShowCertificates(ctx, argc, argv, quals);
+    if (strlen(sub) >= 5 && MatchesPrefix(sub, "TIMEZONE")) return SysInfo_ShowTimezone(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "WIFI"))     return SysInfo_ShowWifi(ctx, argc, argv, quals);
+    if (_stricmp(sub, "PATH") == 0)     return SysInfo_ShowPath(ctx, argc, argv, quals);
+    if (_stricmp(sub, "USB") == 0)      return SysInfo_ShowUsb(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "BLUETOOTH")) return SysInfo_ShowBluetooth(ctx, argc, argv, quals);
+
     if (MatchesPrefix(sub, "LICENSE")) {
         return ShowLicenseStatus(ctx, option, argc, argv, quals);
+    }
+
+    if (MatchesPrefix(sub, "CONTAINER") || MatchesPrefix(sub, "KUBE") ||
+        MatchesPrefix(sub, "AZURE") || MatchesPrefix(sub, "AWS")) {
+        char buf[MAX_PATH] = {0};
+        if (MatchesPrefix(sub, "CONTAINER")) {
+            bool has_docker = SearchPathA(NULL, "docker.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            bool has_podman = SearchPathA(NULL, "podman.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            bool has_wsl = SearchPathA(NULL, "wsl.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            printf("\nContainer Runtime Status:\n");
+            printf("  Docker CLI:    %s\n", has_docker ? "AVAILABLE" : "Not found on PATH");
+            printf("  Podman CLI:    %s\n", has_podman ? "AVAILABLE" : "Not found on PATH");
+            printf("  WSL Fallback:  %s\n\n", has_wsl ? "AVAILABLE (/WSL)" : "Not available");
+        } else if (MatchesPrefix(sub, "KUBE")) {
+            bool has_kubectl = SearchPathA(NULL, "kubectl.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            bool has_helm = SearchPathA(NULL, "helm.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            char ns[128] = "default";
+            GetEnvironmentVariableA("KUBE_NAMESPACE", ns, sizeof(ns));
+            printf("\nKubernetes CLI Status:\n");
+            printf("  kubectl:       %s\n", has_kubectl ? "AVAILABLE" : "Not found on PATH");
+            printf("  helm:          %s\n", has_helm ? "AVAILABLE" : "Not found on PATH");
+            printf("  Namespace Env: %s\n\n", ns);
+        } else if (MatchesPrefix(sub, "AZURE")) {
+            bool has_az = SearchPathA(NULL, "az.cmd", NULL, sizeof(buf), buf, NULL) > 0 ||
+                          SearchPathA(NULL, "az.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            char sub_id[128] = "(not set)";
+            GetEnvironmentVariableA("AZURE_SUBSCRIPTION_ID", sub_id, sizeof(sub_id));
+            printf("\nAzure CLI Status:\n");
+            printf("  az CLI:        %s\n", has_az ? "AVAILABLE" : "Not found on PATH");
+            printf("  Subscription:  %s\n\n", sub_id);
+        } else {
+            bool has_aws = SearchPathA(NULL, "aws.exe", NULL, sizeof(buf), buf, NULL) > 0;
+            char region[64] = "(not set)";
+            if (!GetEnvironmentVariableA("AWS_DEFAULT_REGION", region, sizeof(region))) {
+                GetEnvironmentVariableA("AWS_REGION", region, sizeof(region));
+            }
+            char profile[64] = "default";
+            GetEnvironmentVariableA("AWS_PROFILE", profile, sizeof(profile));
+            printf("\nAWS CLI Status:\n");
+            printf("  aws CLI:       %s\n", has_aws ? "AVAILABLE" : "Not found on PATH");
+            printf("  Region Env:    %s\n", region);
+            printf("  Profile Env:   %s\n\n", profile);
+        }
+        return 0;
     }
 
     if (MatchesPrefix(sub, "LOGICAL")) {

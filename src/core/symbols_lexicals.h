@@ -12,7 +12,9 @@ bool SetSymbol(ExecutionContext *ctx, const char *name, const char *value);
 bool DeleteSymbol(ExecutionContext *ctx, const char *name);
 bool ParseLexicalInteger(const char *text, long long *value);
 bool IsQuotedLexicalArgument(const char *source);
-bool ParseLexicalArguments(const char *open_paren, char arguments[3][WCL_MAX_INPUT], int *argument_count, const char **after_function);
+#define WCL_MAX_LEXICAL_ARGS 9
+
+bool ParseLexicalArguments(const char *open_paren, char arguments[WCL_MAX_LEXICAL_ARGS][WCL_MAX_INPUT], int *argument_count, const char **after_function);
 bool ExpandLexicalArgument(ExecutionContext *ctx, const char *source, char *value, size_t capacity, int depth);
 bool ApplyLexicalEdit(char *value, const char *edit_list);
 bool EvaluateLexicalEnvironment(ExecutionContext *ctx, const char *item, char *result, size_t capacity);

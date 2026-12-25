@@ -1,7 +1,7 @@
 # WCL Built-in Command Reference Manual
 
 > **Windows Command Language (WCL)**  
-> **Reference Version:** 9.2-2026  
+> **Reference Version:** 9.5-2026  
 > **Format:** Alphabetical Command Reference  
 
 ---
@@ -11,19 +11,26 @@
 | Command | Category | Summary |
 | :--- | :--- | :--- |
 | [ALLOCATE](#allocate) | Storage | Allocates or reserves a logical drive or volume. |
-| [ANALYZE](#analyze) | System Diagnostics | Analyzes crash dumps, disk structures, or event logs. |
+| [ANALYZE](#analyze) | System Diagnostics | Analyzes crash dumps, disk structures, PE images, object files, or PDB symbols. |
 | [APPEND](#append) | File Operations | Appends source file contents to an existing destination file. |
 | [ASSIGN](#assign) | Environment | Creates or assigns a process logical name equivalence. |
+| [ATTACH](#attach) | Process Control | Attaches to and waits on an active `SPAWN/NOWAIT` subprocess. |
 | [AUTHORIZE](#authorize) | Security | Displays or inspects user security attributes and UAF credentials. |
 | [BACKUP](#backup) | Storage & Archive | Copies, archives, and verifies files and directory structures. |
+| [CANCEL](#cancel) | Job Scheduling | Cancels an active background job or Windows scheduled task. |
+| [CC](#cc--cxx) | Developer Tools | Compiles C source files via `clang.exe` or MSVC `cl.exe`. |
 | [CHECKSUM](#checksum) | Security & Integrity | Computes cryptographic SHA-256 or MD5 hashes of files. |
 | [CLOSE](#close) | File Channels | Closes an active I/O channel opened via `OPEN`. |
+| [CMS](#cms) | Developer Tools | DECset CMS-style wrapper around `git.exe`. |
 | [CONNECT](#connect) | Remote Management | Connects terminal to a remote node via SSH, RDP, or WinRM. |
 | [CONTINUE](#continue) | Script Control | Resumes execution of a paused procedure or loop. |
 | [CONVERT](#convert) | File Operations | Converts file record formats, line endings, or character encodings. |
 | [COPY](#copy) | File Operations | Copies one or more files to a destination specification. |
 | [CREATE](#create) | File Operations | Creates a new text file interactively or creates a directory. |
+| [CXX](#cc--cxx) | Developer Tools | Compiles C++ source files via `clang++.exe` or MSVC `cl.exe`. |
+| [DEALLOCATE](#deallocate) | Storage | Releases a device reference (companion to `ALLOCATE`). |
 | [DEASSIGN](#deassign) | Environment | Removes a previously assigned logical name. |
+| [DEBUG](#debug) | Developer Tools | Launches LLVM `lldb.exe` on an executable or PID. |
 | [DEFINE](#define) | Environment | Associates an equivalence string with a logical name. |
 | [DELETE](#delete) | File Operations | Removes files, directory structures, or process symbols. |
 | [DIFFERENCE](#difference) | File Operations | Compares two text files and displays line-by-line differences. |
@@ -33,11 +40,20 @@
 | [DUMP](#dump) | File Operations | Displays binary file contents in formatted hexadecimal and ASCII. |
 | [ERRORLOG](#errorlog) | System Diagnostics | Displays recent Windows System, Application, or Security event logs. |
 | [EXIT](#exit) | Script Control | Terminates the current command procedure with an exit status code. |
+| [FORMAT](#format) | Developer Tools | Formats C/C++ source files via `clang-format.exe`. |
+| [FORTRAN](#fortran) | Developer Tools | Compiles Fortran source files via LLVM `flang.exe`. |
 | [HELP](#help) | System Information | Displays interactive help topics and qualifier syntax descriptions. |
 | [INITIALIZE](#initialize) | Storage | Formats a volume or initializes disk partition metadata. |
 | [INQUIRE](#inquire) | Script Control | Interactively prompts the operator and sets a symbol. |
 | [IRIS](#iris) | Text Editor | Launches the integrated full-screen text editor (DEC EVE clone). |
+| [LIBRARY](#library) | Developer Tools | Manages static libraries via `llvm-lib.exe` or MSVC `lib.exe`. |
+| [LICENSE](#license) | System Information | Displays live Windows OS activation and license status. |
+| [LINK](#link) | Developer Tools | Links object files and libraries via `lld-link.exe` or MSVC `link.exe`. |
 | [LOGOUT](#logout) | Shell Control | Terminates the interactive WCL session and returns to Windows. |
+| [MACRO](#macro) | Developer Tools | Assembles x64 assembly files via `llvm-ml64.exe` or `ml64.exe`. |
+| [MERGE](#merge) | File Operations | Merges two or more pre-sorted text files into one output file. |
+| [MESSAGE](#message) | System Diagnostics | Translates a Win32 or status code into its message text. |
+| [MMS](#mms) | Developer Tools | Runs build files via MSVC `nmake.exe` or `ninja.exe`. |
 | [MONITOR](#monitor) | System Diagnostics | Displays real-time CPU, memory, and I/O utilization counters. |
 | [MOUNT](#mount) | Storage | Mounts a volume or assigns a drive letter to a block device. |
 | [OPEN](#open) | File Channels | Opens a file stream and assigns it to a logical channel name. |
@@ -51,6 +67,8 @@
 | [REGISTRY](#registry) | System Administration | Views, edits, creates, deletes, and exports Windows Registry keys and values. |
 | [RENAME](#rename) | File Operations | Renames or moves a file or directory. |
 | [REPLY](#reply) | Operations | Broadcasts an administrative message or rings terminal bells. |
+| [REQUEST](#request) | Operations | Sends an OPCOM-style operator request message (companion to `REPLY`). |
+| [RESOURCE](#resource) | Developer Tools | Compiles Windows `.rc` resource scripts via `llvm-rc.exe` or `rc.exe`. |
 | [RUN](#run) | Process Control | Launches an external binary executable. |
 | [SEARCH](#search) | File Operations | Searches files or standard input for text strings. |
 | [SET](#set) | Environment | Sets shell options, prompt, verification, host, or clock time. |
@@ -62,6 +80,7 @@
 | [STOP](#stop) | Process Control | Terminates an identified process by image name or PID. |
 | [SUBMIT](#submit) | Job Scheduling | Enqueues a `.COM` script into the Windows Task Scheduler. |
 | [SYNCHRONIZE](#synchronize) | Process Control | Waits for completion of a scheduled batch job. |
+| [TIDY](#tidy) | Developer Tools | Runs static analysis on C/C++ files via `clang-tidy.exe`. |
 | [TYPE](#type) | File Operations | Displays the text contents of one or more files. |
 | [UNLOCK](#unlock) | File Operations | Clears stale file locks or closes abandoned file handles. |
 | [WAIT](#wait) | Script Control | Delays procedure execution for a specified time interval. |
@@ -129,6 +148,18 @@
 
 ---
 
+### ATTACH
+**Syntax:** `ATTACH [entry-id | command-name]`  
+**Summary:** Attaches to and waits on an active `SPAWN/NOWAIT` subprocess.  
+* **Behavior:** Connects to the matching background job (or the first active job if omitted), waits for completion, and prints the exit status.
+* **Example:**  
+  ```dcl
+  $ SPAWN/NOWAIT "ping -n 5 localhost"
+  $ ATTACH 1
+  ```
+
+---
+
 ### AUTHORIZE
 **Syntax:** `AUTHORIZE [username] [/FULL] [/USER=username]`  
 **Summary:** Displays OpenVMS User Authorization File (UAF) security records mapped to Windows accounts.  
@@ -158,6 +189,20 @@
   ```dcl
   $ BACKUP C:\Source\*.* D:\Backup\ /INCREMENTAL /RECORD /LOG
   $ BACKUP C:\Source\*.* D:\Backup\ /COMPARE
+  ```
+
+---
+
+### CANCEL
+**Syntax:** `CANCEL entry-id|task-name [/CONFIRM] [/DRYRUN]`  
+**Summary:** Cancels a WCL background job or Windows scheduled task.  
+* **Qualifiers:**  
+  * `/CONFIRM` — Prompts interactively before cancelling.  
+  * `/DRYRUN` — Previews cancellation without terminating jobs or deleting tasks.  
+* **Example:**  
+  ```dcl
+  $ CANCEL 1 /DRYRUN
+  $ CANCEL WCL_NightlyBackup /CONFIRM
   ```
 
 ---
@@ -255,6 +300,17 @@
   $ CREATE /DIRECTORY [.BUILD.OBJ]
   $ CREATE notes.txt
   (Type lines, end with Ctrl+Z)
+  ```
+
+---
+
+### DEALLOCATE
+**Syntax:** `DEALLOCATE device [/ALL] [/DRYRUN]`  
+**Summary:** Releases a device reference (companion to `ALLOCATE`).  
+* **Windows Mapping:** Verifies the drive letter is present and reports that no exclusive device lease was held.
+* **Example:**  
+  ```dcl
+  $ DEALLOCATE E: /DRYRUN
   ```
 
 ---
@@ -428,15 +484,100 @@
 
 ---
 
-### MONITOR
-**Syntax:** `MONITOR [SYSTEM|CPU|MEMORY|DISK] [/INTERVAL=secs] [/COUNT=n]`  
-**Summary:** Displays dynamic performance counters.  
+### LICENSE
+**Syntax:** `LICENSE [STATUS|LIST] [/FULL|/BRIEF] [/NOOUTPUT]`  
+**Summary:** Displays live Windows OS activation and license status (standalone verb equivalent to `SHOW LICENSE`).  
 * **Qualifiers:**  
-  * `/INTERVAL=s` — Refresh interval in seconds (default: 2).  
-  * `/COUNT=n` — Iteration count (default: 5).  
+  * `/FULL` — Includes licensing channel, edition mask, masked partial product key, assigned processors, and CPU architecture.  
+  * `/BRIEF` — Prints only the license status summary table.  
+  * `/NOOUTPUT` — Suppresses output.  
 * **Example:**  
   ```dcl
+  $ LICENSE
+  $ LICENSE STATUS /FULL
+  ```
+
+---
+
+### MERGE
+**Syntax:** `MERGE input-file1 input-file2 [input-fileN...] output-file [/NODUPLICATES] [/LOG] [/DRYRUN]`  
+**Summary:** Performs a k-way merge of two or more pre-sorted text files (companion to `SORT`).  
+* **Qualifiers:**  
+  * `/NODUPLICATES` — Suppresses consecutive duplicate records.  
+  * `/LOG` — Reports total merged record count.  
+  * `/DRYRUN` — Previews the merge target without creating the output file.  
+* **Example:**  
+  ```dcl
+  $ MERGE part1.txt part2.txt combined.txt /NODUPLICATES /LOG
+  ```
+
+---
+
+### MESSAGE
+**Syntax:** `MESSAGE [status-code]`  
+**Summary:** Translates a decimal or `0x`-hex Win32 status code into its system message text. Defaults to the current `$STATUS` / last Win32 error value when omitted.  
+* **Example:**  
+  ```dcl
+  $ MESSAGE 0
+  $ MESSAGE 0x5
+  ```
+
+---
+
+### MONITOR
+**Syntax:** `MONITOR [class[,...]] [/qualifiers]`  
+**Summary:** Displays real-time dynamic system performance counters authentic to OpenVMS MONITOR.  
+* **Classes:**
+  * `SYSTEM` — Real-time system performance overview dashboard (default)
+  * `CPU` (or `CPUS`) — Multiprocessor per-core utilization and mode breakdown
+  * `PROCESSES` — Top active process resource consumers
+  * `DISK` (or `DISKS`) — Disk capacity, utilization, and volume statistics
+  * `PAGE` (or `PAGING` / `MEMORY`) — Physical memory, commit limits, cache, and page fault rates
+  * `MODES` — Processor execution modes (Kernel, User, Idle, Interrupt)
+  * `STATES` — Process scheduler states (CUR, COM, LEF, HIB, MWAIT, SUSP)
+  * `IO` — Direct and buffered I/O operation rates
+  * `ALL` — Tabular summary of all system metrics
+* **Qualifiers:**  
+  * `/INTERVAL=s` — Refresh and collection interval in seconds (default: 3).  
+  * `/COUNT=n` — Number of display iterations (default: continuous in interactive console; 1 in batch/pipeline).  
+  * `/CURRENT` — Displays current interval statistics with horizontal bar graphs (default).  
+  * `/AVERAGE` — Displays cumulative session average statistics.  
+  * `/MINIMUM` — Displays minimum observed statistics.  
+  * `/MAXIMUM` — Displays maximum peak statistics.  
+  * `/ALL` — Displays structured statistical table with CUR, AVE, MIN, MAX columns.  
+  * `/TOPCPU` — (PROCESSES class) Sorts top processes by CPU utilization (default).  
+  * `/TOPFAULT` — (PROCESSES class) Sorts top processes by page fault rate.  
+  * `/TOPDIO` — (PROCESSES class) Sorts top processes by Direct I/O rate.  
+  * `/TOPBIO` — (PROCESSES class) Sorts top processes by Buffered I/O rate.  
+  * `/OUTPUT=filespec` — Directs monitor output to a report file.  
+  * `/RECORD=filespec` — Records live performance frames to a log file.  
+  * `/PLAYBACK=filespec` — Replays previously recorded performance data from a file.  
+  * `/SUMMARY` — Outputs cumulative statistical summary report at session completion.  
+  * `/NODISPLAY` — Suppresses terminal screen output (used with `/RECORD` or `/OUTPUT`).  
+  * `/COMMENT="text"` — Annotates the monitor session with header text.  
+  * `/VIEWING_TIME=s` — Sets monitoring session duration in seconds.  
+  * `/DRYRUN` — Previews monitor session configuration without sampling.  
+  * `/CONFIRM` — Prompts interactively before starting monitor session.  
+* **Interactive Navigation Keys:**  
+  * `Q` / `ESC` / `Ctrl+C` — Quit monitor and return to DCL prompt.  
+  * `Space` — Force immediate screen refresh.  
+  * `S` — Switch to SYSTEM view.  
+  * `C` — Switch to CPU view.  
+  * `P` — Switch to PROCESSES view.  
+  * `D` — Switch to DISK view.  
+  * `M` — Switch to PAGE / MEMORY view.  
+  * `O` — Switch to MODES view.  
+  * `T` — Switch to STATES view.  
+  * `I` — Switch to IO view.  
+  * `A` — Switch to ALL view.  
+* **Examples:**  
+  ```dcl
+  $ MONITOR
   $ MONITOR CPU /INTERVAL=1 /COUNT=10
+  $ MONITOR PROCESSES /TOPCPU /INTERVAL=2
+  $ MONITOR /RECORD=SYS_PERF.DAT /INTERVAL=1 /COUNT=5
+  $ MONITOR /PLAYBACK=SYS_PERF.DAT /INTERVAL=1
+  $ MONITOR /OUTPUT=MONITOR_REPORT.TXT /SUMMARY /COUNT=3
   ```
 
 ---
@@ -590,6 +731,19 @@
 
 ---
 
+### REQUEST
+**Syntax:** `REQUEST message-text [/TO=target] [/BELL]`  
+**Summary:** Displays an OPCOM-style operator request message (companion to `REPLY`).  
+* **Qualifiers:**  
+  * `/TO=target` — Names the target operator group (default: `OPERATORS`).  
+  * `/BELL` — Emits a console bell alert.  
+* **Example:**  
+  ```dcl
+  $ REQUEST "Backup tape ready" /TO=OPS /BELL
+  ```
+
+---
+
 ### SEARCH
 **Syntax:** `SEARCH file-spec string`  
 **Summary:** Searches files or `SYS$INPUT` for lines containing the specified text string.  
@@ -620,12 +774,23 @@
   * `SET PROCESS [/PRIORITY=NORMAL|HIGH|IDLE|REALTIME] [/AFFINITY=mask] [/SUSPEND|/RESUME] [/IDENTIFICATION=pid | name]` — Controls process priority, core affinity, and scheduling state.  
   * `SET TERMINAL [/WIDTH=col] [/PAGE=lines] [/TITLE="text"] [/WRAP|/NOWRAP]` — Configures console buffer width, window title, page size, and autowrap.  
   * `SET PASSWORD [username] [/NEW="pwd"] [/GENERATE] [/DOMAIN=dom] [/LOG]` — Sets account password, prompts masked interactively, or generates cryptographically secure passwords.  
+  * `SET SECURITY file /ACL="user:perm" [/CONFIRM] [/DRYRUN]` (alias: `SET PROTECTION`) — Grants NTFS ACL permissions via `icacls`.  
+  * `SET NETWORK adapter ENABLE|DISABLE [/CONFIRM] [/DRYRUN]` — Enables or disables a Windows network adapter via `netsh`.  
+  * `SET QUEUE|ENTRY name-or-id [ENABLE|DISABLE|HOLD|RELEASE] [/PRIORITY=n] [/CONFIRM] [/DRYRUN]` — Enables/disables WCL scheduled tasks via `schtasks` or updates active background job priority.  
+  * `SET SYMBOL name value [/DRYRUN]` — Defines or updates a process symbol.  
+  * `SET KEY key-name definition [/DRYRUN]` — Stores a console key binding as a `WCL$KEY_<name>` logical.  
 * **Example:**  
   ```dcl
   $ SET DEFAULT E:\Github\WCL
   $ SET PROMPT "VMS$ "
   $ SET TERMINAL /TITLE="Production Shell" /WRAP
   $ SET FILE data.txt /PROTECTION=(S:RWED,O:RWED,G:RE,W:RE) /LOG
+  $ SET SECURITY report.txt /ACL="Users:RX" /CONFIRM
+  $ SET NETWORK "Ethernet" DISABLE /DRYRUN
+  $ SET QUEUE WCL_Task DISABLE /DRYRUN
+  $ SET ENTRY 1 /PRIORITY=10
+  $ SET SYMBOL MY_FLAG TRUE
+  $ SET KEY F5 "SHOW SYSTEM"
   $ SET PROCESS /PRIORITY=HIGH /IDENTIFICATION=1420
   $ SET PASSWORD /GENERATE
   $ SET PASSWORD admin /NEW="P@ssw0rd2026!" /LOG
@@ -648,7 +813,7 @@
 | `SHOW DUMP_OPTIONS` | Windows crash dump configuration and registry settings. |
 | `SHOW ERRORLOG` | Recent critical event log entries. |
 | `SHOW INTRUSION` | Authentic Intrusion Detection Database table mapped to Windows failed logons (Event ID 4625). |
-| `SHOW LICENSE` | Authentic License Management Facility (LMF) table with Windows OS edition, PAK types, and allocated cores. |
+| `SHOW LICENSE` | Live Windows OS activation status (via CIM `SoftwareLicensingProduct`), licensing channel, masked partial product key, edition, and allocated cores. |
 | `SHOW LOGICAL` | Process and system logical name tables. |
 | `SHOW MEMORY` | Physical RAM, paging file usage, commit charges, and cache. |
 | `SHOW NETWORK` | Network adapter addresses, IPv4/IPv6 status, gateways, DNS. |
@@ -742,14 +907,18 @@
 ---
 
 ### SUBMIT
-**Syntax:** `SUBMIT procedure-spec [/AFTER=time]`  
-**Summary:** Schedules a command procedure to run in the background via Windows Task Scheduler.  
+**Syntax:** `SUBMIT procedure [P1 ... P8] [/PARAMETERS=(p1,p2,...)] [/AFTER=YYYY-MM-DDTHH:MM] [/DAILY] [/WEEKLY] [/EVERY=minutes] [/NAME=jobname] [/LOG_FILE=file|/NOLOG_FILE] [/PRIORITY=n] [/HOLD] [/CONFIRM] [/DRYRUN]`  
+**Summary:** Submits a command procedure immediately as a detached batch job (persisted in `%LOCALAPPDATA%\WCL\jobs.dat` and reconciled by `SHOW QUEUE` / `CANCEL`) or schedules a one-time/recurring job via Windows Task Scheduler.  
 * **Qualifiers:**  
-  * `/AFTER="time"` — Execution time (e.g., `"23:30"` or `"+01:00"`).  
-  * `/LOG` — Logs job submission details.  
+  * `/AFTER=time` (or `/AT=time`) — One-time execution time in `YYYY-MM-DDTHH:MM` format.  
+  * `/DAILY`, `/WEEKLY`, `/EVERY=minutes` — Recurring Task Scheduler schedule (supports `/PARAMETERS` and `/LOG_FILE`).  
+  * `/PARAMETERS=(p1,p2,...)` — Parameters passed to the procedure as `P1`..`P8`.  
+  * `/NAME=jobname` — Custom job/task name.  
+  * `/LOG_FILE=file` | `/NOLOG_FILE` — Override or suppress output log capture.  
+  * `/PRIORITY=n`, `/HOLD`, `/CONFIRM`, `/DRYRUN`.  
 * **Example:**  
   ```dcl
-  $ SUBMIT DAILY_BACKUP.COM /AFTER="02:00"
+  $ SUBMIT DAILY_BACKUP.COM /DAILY /PARAMETERS=(full,prod) /LOG_FILE=backup.log /NAME=NIGHTLY
   ```
 
 ---
@@ -782,3 +951,296 @@
   $ WAIT 00:00:05
   $ WAIT 10
   ```
+
+---
+
+## Developer Tools (LLVM/Clang & VS Build Tools)
+
+All developer tool commands auto-locate executables in `C:\Program Files\LLVM\bin`, `PATH`, and installed VS Build Tools (`MSVC\*\bin\HostX64\x64`), and support `/DRYRUN` and `/LOG`.
+
+### CC / CXX
+`CC|CXX source-file [...] [/OBJECT=file] [/INCLUDE=dir] [/DEFINE=sym] [/OPTIMIZE|/NOOPTIMIZE] [/DEBUG] [/WARNINGS] [/STANDARD=std] [/PREPROCESS] [/MSVC] [/LOG] [/DRYRUN]`  
+Compiles C/C++ source files via `clang.exe`/`clang++.exe` (default) or MSVC `cl.exe` (`/MSVC`).
+
+### FORTRAN
+`FORTRAN source-file [...] [/OBJECT=file] [/INCLUDE=dir] [/OPTIMIZE] [/DEBUG] [/LOG] [/DRYRUN]`  
+Compiles Fortran source files via LLVM `flang.exe`.
+
+### MACRO
+`MACRO asm-file [/OBJECT=file] [/INCLUDE=dir] [/DEBUG] [/MSVC] [/LOG] [/DRYRUN]`  
+Assembles x64 assembly via `llvm-ml64.exe` (default) or MSVC `ml64.exe` (`/MSVC`).
+
+### LINK
+`LINK obj-or-lib [...] [/EXECUTABLE=file] [/DEBUG] [/MAP[=file]] [/SHARE] [/LIBPATH=dir] [/SUBSYSTEM=CONSOLE|WINDOWS] [/MSVC] [/LOG] [/DRYRUN]`  
+Links object files and libraries via `lld-link.exe` (default) or MSVC `link.exe` (`/MSVC`).
+
+### LIBRARY
+`LIBRARY lib-file [obj-file...] [/CREATE] [/LIST] [/EXTRACT] [/OUTPUT=file] [/MSVC] [/LOG] [/DRYRUN]`  
+Manages static libraries via `llvm-lib.exe` (default) or MSVC `lib.exe` (`/MSVC`).
+
+### DEBUG
+`DEBUG [executable [args...]] [/IDENTIFICATION=pid] [/LOG] [/DRYRUN]`  
+Launches LLVM `lldb.exe` on an executable or attaches to a running process ID.
+
+### MMS
+`MMS [target...] [/DESCRIPTION=makefile] [/TARGET=name] [/MACRO=def] [/IGNORE] [/VERIFY] [/MSVC] [/LOG] [/DRYRUN]`  
+Runs build files via MSVC `nmake.exe` (or `ninja.exe` when `build.ninja` is present).
+
+### RESOURCE
+`RESOURCE file.rc [/OUTPUT=file.res] [/INCLUDE=dir] [/DEFINE=sym] [/MSVC] [/LOG] [/DRYRUN]`  
+Compiles Windows `.rc` resource scripts via `llvm-rc.exe` (default) or MSVC `rc.exe` (`/MSVC`).
+
+### FORMAT
+`FORMAT source-file [...] [/INPLACE] [/STYLE=name] [/LOG] [/DRYRUN]`  
+Formats C/C++ source files via `clang-format.exe`.
+
+### TIDY
+`TIDY source-file [...] [/CHECKS=expr] [/LOG] [/DRYRUN]`  
+Runs static analysis via `clang-tidy.exe`.
+
+### CMS
+`CMS STATUS|SHOW|HISTORY|DIFF|FETCH|RESERVE|REPLACE|CREATE [args...] [/LOG] [/DRYRUN]`  
+DECset CMS-style wrapper around `git.exe`.
+
+---
+
+## Cloud & Container Commands
+
+All cloud/container commands auto-detect native Windows CLIs on `PATH` and standard install directories, support `/WSL` fallback (`wsl.exe <tool>`), `/LOG`, fail-closed `/CONFIRM`, and `/DRYRUN` preview even when the underlying CLI is not yet installed.
+
+### CONTAINER
+`CONTAINER LIST|IMAGES|RUN|START|STOP|RESTART|REMOVE|LOGS|EXEC|BUILD|PULL|PUSH|INSPECT|PRUNE|COMPOSE|NETWORK|VOLUME|STATS|TOP [args...] [/ALL] [/NAME=] [/PORT=] [/VOLUME=] [/ENV=] [/DETACH] [/INTERACTIVE] [/TAIL=n] [/FOLLOW] [/TAG=] [/FILE=] [/PLATFORM=] [/TARGET=] [/NOCACHE] [/JSON] [/PODMAN] [/WSL] [/CONFIRM] [/DRYRUN] [/LOG]`  
+Docker/Podman container, image, compose (`UP|DOWN|PS|LOGS`), network, volume, and live stats management.
+
+### KUBE
+`KUBE GET|DESCRIBE|LOGS|APPLY|DELETE|EXEC|SCALE|CONTEXT|NAMESPACE|PORT_FORWARD|ROLLOUT|EVENTS|TOP|COPY|HELM [args...] [/NAMESPACE=ns] [/CONTEXT=ctx] [/ALL] [/OUTPUT=fmt] [/JSON] [/TAIL=n] [/FOLLOW] [/CONTAINER=c] [/REPLICAS=n] [/WSL] [/CONFIRM] [/DRYRUN] [/LOG]`  
+Kubernetes cluster and Helm chart management.
+
+### AZURE
+`AZURE LOGIN|LOGOUT|ACCOUNT|GROUP|VM|STORAGE|AKS|ACR|WEBAPP|FUNCTION|KEYVAULT|EXEC [args...] [/GROUP=rg] [/LOCATION=loc] [/SUBSCRIPTION=sub] [/OUTPUT=fmt] [/JSON] [/DEVICE_CODE] [/WSL] [/CONFIRM] [/DRYRUN] [/LOG]`  
+Microsoft Azure resource management via `az` (including `STORAGE LIST|UPLOAD|DOWNLOAD|DELETE` and `ACCOUNT LIST|SET`).
+
+### AWS
+`AWS LOGIN|IDENTITY|CONFIGURE|S3|EC2|EKS|ECR|LAMBDA|LOGS|SECRETS|SSM|CFN|STACK|EXEC [args...] [/REGION=r] [/PROFILE=p] [/OUTPUT=fmt] [/JSON] [/PAYLOAD=file] [/WSL] [/CONFIRM] [/DRYRUN] [/LOG]`  
+Amazon Web Services resource management via `aws` (including `S3 SYNC|PRESIGN`, `SECRETS LIST|GET`, and `LOGIN` for `aws sso login`).
+
+**Integrations:**
+* `COPY` supports `s3://...` and `az://...` cloud storage URIs.
+* `SHOW CONTAINER`, `SHOW KUBE`, `SHOW AZURE`, and `SHOW AWS` display CLI availability and active environment settings.
+* `F$CLOUD(item)` returns `AWS_REGION`, `AWS_PROFILE`, `AZURE_SUB`, `KUBE_CONTEXT`, `KUBE_NAMESPACE`, `CONTAINER_ENGINE`, or `WSL_AVAILABLE`.
+
+---
+
+## HTTP Transfer Commands
+
+### CURL
+`CURL "url" [/METHOD=GET|POST|PUT|DELETE|PATCH|HEAD] [/OUTPUT=file] [/HEADER="Name: Value"] [/DATA=text|@file] [/USER="u:p"] [/TIMEOUT=secs] [/FOLLOW] [/HEAD] [/INCLUDE] [/INSECURE] [/SILENT] [/VERBOSE] [/RESUME] [/PROXY=url] [/LOG] [/DRYRUN]`  
+Full-featured HTTP/HTTPS/FTP client powered by Windows built-in `curl.exe`. Supports multiple `/HEADER` qualifiers. Quote URLs containing `//`.
+
+### WGET
+`WGET "url" [/OUTPUT=file] [/RESUME] [/HEADER="Name: Value"] [/USER="u:p"] [/TIMEOUT=secs] [/INSECURE] [/SILENT] [/VERBOSE] [/PROXY=url] [/LOG] [/DRYRUN]`  
+File downloader powered by Windows built-in `curl.exe`. Follows redirects automatically and saves to the remote filename unless `/OUTPUT` is specified.
+
+### PS
+`PS "powershell-command" [/JSON] [/LOG] [/DRYRUN]`  
+Executes a PowerShell command inside WCL pipelines. `/JSON` pipes output through `ConvertTo-Json -Compress` for use with `F$JSON(json_text, "dot.path")`.
+
+### SOURCE
+`SOURCE "script.bat" [args...] [/LOG] [/DRYRUN]`  
+Runs a `.BAT`/`.CMD` script via `cmd.exe`, imports added/changed/removed environment variables into WCL, suppresses noisy script stdout/stderr cleanly, and preserves `cmd.exe`'s exact exit code in `$STATUS`.
+
+### SHOW DISKS / SHOW STORAGE
+Aliases for `SHOW DEVICES` (supports `/FULL`, `/SERVED`, and drive filters like `SHOW DISKS C: /FULL`).
+
+### SHOW THREADS
+`SHOW THREADS [pid] [/TOP=n] [/FULL]`  
+Lists the top processes sorted descending by thread count (default top 20; `/FULL` shows all) using Win32 ToolHelp snapshots. When `<pid>` is provided, lists each individual thread (`TID`, `BasePri`, `OwnerPID`) belonging to that process.
+
+### SHOW HANDLECOUNT / SHOW HANDLES
+`SHOW HANDLECOUNT [pid] [/TOP=n] [/FULL]` (alias: `SHOW HANDLES`)  
+Lists the top processes sorted descending by open Win32 handle count via `GetProcessHandleCount()` (marking protected/inaccessible processes as `(denied)`). When `<pid>` is provided, reports that process's exact handle count, thread count, and image name.
+
+### Native Pure-Win32 `SHOW` Extensions (Zero PowerShell / Zero External Wrappers)
+| Command | Qualifiers / Arguments | Win32 Source |
+| :--- | :--- | :--- |
+| `SHOW STARTUP` | — | Registry `HKCU`/`HKLM\...\Run`, `RunOnce`, `WOW6432Node`, Startup folders |
+| `SHOW SOFTWARE` | `[filter] [/FILTER=pat] [/TOP=n] [/FULL]` | Registry 64-bit, 32-bit, and `HKCU` `Uninstall` keys |
+| `SHOW HOTFIX` | `[/TOP=n] [/FULL]` | Registry `Component Based Servicing\Packages` (`KB*` packages) |
+| `SHOW DNS` | — | `GetAdaptersAddresses` DNS server list per adapter (IPv4 & IPv6) |
+| `SHOW ROUTES` | `[/TOP=n] [/FULL]` | `GetIpForwardTable2` IPv4 & IPv6 routing table |
+| `SHOW ARP` | `[/TOP=n] [/FULL]` | `GetIpNetTable2` IPv4 & IPv6 neighbor/ARP cache |
+| `SHOW SHARES` | — | `NetShareEnum` local SMB shares (level 2, level 1 fallback) |
+| `SHOW SESSIONS` | — | `WTSEnumerateSessionsA` (interactive/RDP) + `NetSessionEnum` (SMB) |
+| `SHOW DRIVERS` | `[/TOP=n] [/FULL]` | `EnumDeviceDrivers` + `GetDeviceDriverBaseNameA` |
+| `SHOW EVENTLOG` | `[System\|Application\|Security] [/COUNT=n]` | `OpenEventLogA` + `ReadEventLogA` |
+| `SHOW POWER` | — | `GetSystemPowerStatus` + `PowerGetActiveScheme` |
+| `SHOW HOSTS` | — | Direct read of `%SystemRoot%\System32\drivers\etc\hosts` |
+| `SHOW BITLOCKER` | — | `FindFirstVolumeA` + `GetVolumeInformationA` + BitLocker `BootStatus` |
+| `SHOW SCHEDULE` | `[/TOP=n] [/FULL]` | Native Task Scheduler COM (`ITaskService`) |
+| `SHOW HARDWARE` | — | `GetSystemInfo` + `GlobalMemoryStatusEx` + BIOS/CPU/OS Registry |
+| `SHOW CERTIFICATES` / `SHOW CERTIFICATE` | `[/STORE=MY\|Root\|CA] [/MACHINE] [/TOP=n] [/FULL]` | `CertOpenSystemStoreA` / `CertEnumCertificatesInStore` (`crypt32.lib`) |
+| `SHOW TIMEZONE` | — | `GetDynamicTimeZoneInformation` |
+| `SHOW WIFI` | — | Native WLAN API (`WlanOpenHandle`, `WlanQueryInterface`) |
+| `SHOW PATH` | — | Splits `PATH` and flags `[OK]` vs `[MISSING]` directories |
+| `SHOW USB` | `[/TOP=n] [/FULL]` | Connected USB devices via `SetupDiGetClassDevsA` (`setupapi.lib`) |
+| `SHOW BLUETOOTH` | `[/TOP=n] [/FULL]` | Local Bluetooth radios and paired/connected devices (`bthprops.lib`) |
+
+### Native Pure-Win32 `SET` Extensions (Zero PowerShell / Zero External Wrappers)
+| Command | Arguments & Qualifiers | Win32 API |
+| :--- | :--- | :--- |
+| `SET CLIPBOARD` | `<text...> [/DRYRUN]` | `OpenClipboard` / `SetClipboardData(CF_TEXT)` |
+| `SET PRIORITY` | `<pid> <IDLE\|BELOW_NORMAL\|NORMAL\|ABOVE_NORMAL\|HIGH\|REALTIME> [/DRYRUN] [/CONFIRM]` | `OpenProcess` + `SetPriorityClass` |
+| `SET AFFINITY` | `<pid> <hex-or-dec-mask> [/DRYRUN] [/CONFIRM]` | `OpenProcess` + `SetProcessAffinityMask` |
+| `SET TITLE` | `<text...> [/DRYRUN]` | `SetConsoleTitleA` |
+| `SET HOSTS` | `ADD <ip> <host> \| REMOVE <host> [/DRYRUN] [/CONFIRM]` | Atomic temp-file + `MoveFileExA` |
+| `SET DNS` | `<adapter> <ip1[,ip2]\|DHCP> [/DRYRUN] [/CONFIRM]` | Registry `Tcpip\Parameters\Interfaces\{GUID}` (`NameServer`) |
+| `SET PATH` | `ADD\|REMOVE <dir> [/DRYRUN] [/CONFIRM]` | Registry `HKCU\Environment` (`Path`) + `WM_SETTINGCHANGE` broadcast |
+| `SET HIDDEN` | `<file> ON\|OFF [/DRYRUN] [/CONFIRM]` | `SetFileAttributesA(FILE_ATTRIBUTE_HIDDEN)` |
+| `SET READONLY` | `<file> ON\|OFF [/DRYRUN] [/CONFIRM]` | `SetFileAttributesA(FILE_ATTRIBUTE_READONLY)` |
+| `SET POWER` | `<BALANCED\|HIGH\|SAVER> [/DRYRUN] [/CONFIRM]` | `PowerSetActiveScheme` (`powrprof.lib`) |
+| `SET SCHEDULE` | `<task> <ENABLE\|DISABLE\|RUN\|STOP\|DELETE> [/DRYRUN] [/CONFIRM]` | Native Task Scheduler COM (`ITaskService` / `IRegisteredTask`) |
+| `SET USER` | `<username> <ENABLE\|DISABLE> [/DRYRUN] [/CONFIRM]` | `NetUserGetInfo` / `NetUserSetInfo` (`UF_ACCOUNTDISABLE`, `netapi32.lib`) |
+
+---
+
+## Daily-Driver Utilities
+
+### CLIPBOARD
+`CLIPBOARD [GET | SET [text] | CLEAR] [/LOG]`  
+Reads, writes (from argument or piped stdin), or clears the Windows clipboard.
+
+### WHICH (aliases: WHERE, WHENCE)
+`WHICH <command>` | `WHERE <command>` | `WHENCE <command>`  
+Shows whether a command resolves to a WCL built-in/module verb, ambiguous prefix, symbol alias, or exact `PATH`/`PATHEXT` executable.
+
+### FILEINFO
+`FILEINFO <path> [/JSON]`  
+Displays `stat`-style native Win32 metadata for a file, directory, or reparse point: type, byte size, 512-byte blocks, KB/MB/GB breakdown (1024-based), attribute flags & hex mask, hard-link count, volume serial number, file ID (index), and Created/Modified/Accessed timestamps. With `/JSON`, emits compact single-line JSON (`size`, `size_kb`, `size_mb`, `size_gb`, UTC ISO-8601 timestamps) ready for `F$JSON`.
+
+### PWD / SHOW LOCATION / SET LOCATION / CD
+`PWD` | `SHOW LOCATION [/TRANSLATION_ATTRIBUTES]` | `SET LOCATION <dir>` | `CD [dir]`  
+Prints or changes the current Windows working directory (`SHOW LOCATION` is an alias for `SHOW DEFAULT`; `PWD` is its standalone short alias; `SET LOCATION` and `CD` are aliases for `SET DEFAULT`; `CD` with no argument prints the current directory).
+
+### PUSHD / POPD / STACK
+`PUSHD [directory]` | `POPD` | `STACK [/CLEAR]`  
+Manages a 32-deep directory stack without colliding with DCL's `DIR` (`DIRECTORY`) abbreviation.
+
+### TEE
+`TEE <file> [/APPEND]`  
+Streams stdin to both stdout and `<file>`.
+
+### WATCH
+`WATCH "command" [/INTERVAL=secs] [/COUNT=n]`  
+Re-runs `<command>` every N seconds (default 2) with flicker-free VT refresh (`Q`, `ESC`, or `Ctrl+C` to quit).
+
+### PACKAGE
+`PACKAGE LIST|SEARCH|INSTALL|UPGRADE|REMOVE [args...] [/EXACT] [/SOURCE=src] [/CONFIRM] [/DRYRUN] [/LOG]`  
+DCL wrapper for Microsoft Windows Package Manager (`winget.exe`).
+
+### CLEAR / CLS
+`CLEAR | CLS`  
+Clears the terminal screen and moves the cursor to home.
+
+### BENCH
+`BENCH "command"`  
+Measures elapsed wall-clock execution time (ms and seconds) and exit status using `QueryPerformanceCounter`.
+
+### TREE
+`TREE [dir] [/DEPTH=n] [/SIZE]`  
+Displays a compact ASCII directory tree with optional depth limit and file sizes.
+
+### PORT
+`PORT [LIST | <port>] [/KILL] [/CONFIRM] [/DRYRUN]`  
+Lists IPv4 and IPv6 listening TCP ports and owning PIDs via `GetExtendedTcpTable`, with optional `/KILL` + `/CONFIRM`.
+
+### UUID
+`UUID`  
+Generates a cryptographically random RFC 4122 version 4 UUID.
+
+### HASH
+`HASH <file> [/ALG=SHA256|SHA1|MD5] [/VERIFY=expected]`  
+Computes or verifies cryptographic file digests via Windows CryptoAPI.
+
+### WC
+`WC [file]`  
+Counts lines, words, and bytes in `[file]` or piped stdin.
+
+### HEAD / TAIL
+`HEAD [file] [/LINES=n]` | `TAIL [file] [/LINES=n] [/FOLLOW]`  
+Displays the first or last N lines (default 10) of `[file]` or piped stdin. `TAIL /FOLLOW` streams newly appended lines until `Q`, `ESC`, or `Ctrl+C`.
+
+### ENV
+`ENV [LIST | GET <name> | SET <name> <value> | DELETE <name>]`  
+Lists, reads, sets, or deletes process-level Windows environment variables.
+
+### UPTIME
+`UPTIME`  
+Displays elapsed days and `HH:MM:SS` since Windows booted.
+
+### SLEEP
+`SLEEP <seconds>`  
+Pauses execution for the specified number of seconds (supports decimals).
+
+### SERVICE
+`SERVICE LIST | STATUS|START|STOP|RESTART <name> [/CONFIRM] [/DRYRUN]`  
+Native Win32 Service Control Manager utility.
+
+### WHOAMI
+`WHOAMI [/FULL]`  
+Displays `DOMAIN\USER`; `/FULL` adds SID and elevation status.
+
+### TOUCH
+`TOUCH <file> [...]`  
+Creates missing files or updates their last-write timestamp to now.
+
+### ECHO
+`ECHO [text...]`  
+Writes text followed by newline to stdout (pipeline-friendly companion to `WRITE SYS$OUTPUT`).
+
+### WSL
+`WSL LIST|STATUS|RUN|SHELL|START|STOP|SHUTDOWN|SET_DEFAULT|UPDATE [args...] [/DISTRO=name] [/USER=u] [/CONFIRM] [/DRYRUN] [/LOG]`  
+Manages Windows Subsystem for Linux distributions and commands. Also supports `SHOW WSL`, `wsl://distro/path` (`\\wsl.localhost\distro\path`), and `F$PARSE(path, "WSL"|"WINDOWS")`.
+
+### TRACE
+`TRACE <pid> [/INTERVAL=ms] [/COUNT=n]` | `TRACE /DEBUG "exe [args]"`  
+100% native Win32 tracer (no external tools): streams process I/O/fault/handle/CPU deltas, or uses `WaitForDebugEvent` to log process, thread, DLL path, exception, and debug-string events.
+
+### WATCHFILE / SET WATCH FILE
+`WATCHFILE [dir] [/SUBTREE] [/COUNT=n] [/DURATION=secs] [/FILTER=pattern]`  
+100% native Win32 real-time filesystem watcher (`ReadDirectoryChangesW`) printing `CREATED`, `DELETED`, `MODIFIED`, and `RENAMED` events.
+
+### VERIFY
+`VERIFY <file>`  
+Pure Win32 Authenticode digital signature verification (`WinVerifyTrust` / `CryptQueryObject`). Reports `VALID`, `NOT_SIGNED`, `EXPIRED`, `UNTRUSTED`, or `INVALID` plus the embedded signer subject name.
+
+### SYNTAX
+`SYNTAX <script.wcl|.com>`  
+Statically validates a `.wcl` or `.com` procedure without executing it: checks unclosed double quotes, unmatched `IF ... THEN` / `ENDIF`, unmatched `SUBROUTINE` / `ENDSUBROUTINE`, and undefined `GOTO` / `CALL` labels.
+
+### TCPIP
+`TCPIP SHOW <INTERFACE|ROUTES|DNS|ARP|SERVICES|PORTS> | TCPIP PING <host>`  
+Modern OpenVMS unified TCP/IP facade routing directly to WCL's pure-Win32 networking diagnostics.
+
+### SETAUDIT
+`SETAUDIT`  
+Queries Windows Security Audit policy categories natively via `AuditEnumerateCategories` and `AuditQuerySystemPolicy` (zero `auditpol.exe`).
+
+### KEYSTORE
+`KEYSTORE LIST [/STORE=MY|Root|CA] [/MACHINE]` | `KEYSTORE EXPIRING [/DAYS=30]` | `KEYSTORE EXPORT <thumbprint-prefix> <out.cer>` | `KEYSTORE IMPORT <in.cer> [/DRYRUN] [/CONFIRM]`  
+Manages Windows X.509 certificate stores natively via `crypt32.lib`.
+
+### ELEVATE
+`ELEVATE [executable [args...]] [/DRYRUN]`  
+Triggers a Windows UAC elevation prompt via `ShellExecuteExA("runas")` to launch the specified executable (or a new elevated WCL console when omitted).
+
+*(Also added: `READ /TIMEOUT=n` / `/TIME_OUT=n` with `/PROMPT=`, `DIFFERENCE /UNIFIED`, pure-C native ZIP writer/reader in `COMPRESS` / `EXPAND`, `DELETE /DIRECTORY`, `DELETE /TREE`, and `MKDIR` / `RMDIR [/TREE]`.)*
+
+---
+
+## User Modules
+
+### MODULE
+`MODULE LIST | INFO <name> | LOAD <path-or-name> | UNLOAD <name> [/LOG] [/DRYRUN]`  
+Loads, inspects, and unloads user-defined command modules:
+* **Script modules (`.wclmod`)**: Key/value manifest (`name=`, `version=`, `description=`, `verb=VERB|script|summary`). Place in `%LOCALAPPDATA%\WCL\modules\` to auto-load at startup.
+* **Native DLL plugins (`.dll`)**: Compiled against `src/include/wcl_module.h` (`WCL_MODULE_ABI_VERSION 1`), exporting `WclModule_Init` and optional `WclModule_Shutdown`. See `examples/hello_mod.c`.

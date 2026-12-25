@@ -21,8 +21,9 @@ int HelpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
         printf("File specifications use ;N for an explicit version, ;0 or no version for the latest\n");
         printf("input version, and the next version for new output. Wildcards match all versions.\n");
         printf("Command procedures support @files, P1-P8 parameters, symbols, IF/ELSE/ENDIF,\n");
-        printf("GOTO, GOSUB/RETURN, and ON ERROR handlers. See HELP PROCEDURE.\n\n");
-        printf("String lexical functions are available in procedure text. See HELP LEXICAL.\n\n");
+        printf("GOTO, GOSUB/RETURN, SUBROUTINE/ENDSUBROUTINE/CALL, DECK/EOD, and ON ERROR\n");
+        printf("handlers. See HELP PROCEDURE.\n\n");
+        printf("String & system lexical functions are available everywhere. See HELP LEXICAL.\n\n");
         printf("Available Commands:\n\n");
 
         for (int i = 0; i < hcmd->registry->count; ++i) {
@@ -48,16 +49,21 @@ int HelpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
                "  label:                  Declares a branch target.\n"
                "  IF expr THEN command    Conditional execution; ELSE/ENDIF blocks are supported.\n"
                "  GOTO label              Branches to a procedure label.\n"
-               "  GOSUB label / RETURN    Calls and returns from a procedure subroutine.\n"
-               "  ON ERROR GOTO label     Branches after a command failure.\n"
-               "  ON ERROR THEN command   Runs one command after a command failure.\n"
+               "  GOSUB label / RETURN    Calls and returns from a procedure subroutine (shared P1-P8).\n"
+               "  SUBROUTINE name / ENDSUBROUTINE  Declares a named subroutine with scoped P1-P8.\n"
+               "  CALL name [P1 ... P8]   Invokes a SUBROUTINE with local P1-P8 parameters.\n"
+               "  DECK [/DOLLARS=str] / EOD  Inline data block (pairs with CREATE, COPY SYS$INPUT, TYPE SYS$INPUT).\n"
+               "  ON ERROR|WARNING|SEVERE_ERROR|CONTROL_Y GOTO label  Condition handlers.\n"
+               "  ON ERROR|WARNING|SEVERE_ERROR|CONTROL_Y THEN cmd    Single-command handlers.\n"
                "  SET NOON / SET ON       Controls stop-on-error behavior.\n"
                "  SET VERIFY / SET NOVERIFY Displays or suppresses procedure command lines.\n\n"
                "  Conditions support DCL odd-integer and Y/T truth values, balanced parentheses,\n"
                "  numeric and string comparisons, .AND., .OR., and .NOT.\n"
                "  Limits: 8 nested procedures, 8 parameters, 4096 lines, and 2047 characters per command.\n\n"
-               "  OPEN/READ input file; READ input record; CLOSE input reads file records.\n"
-               "  OPEN/WRITE output file; WRITE output record writes a record; OPEN/APPEND adds records.\n"
+               "  OPEN/READ input file; READ [/END_OF_FILE=lbl] [/ERROR=lbl] input rec; CLOSE input.\n"
+               "  OPEN/WRITE output file; WRITE output \"a\" + \"b\" supports '+' concatenation.\n"
+               "  Shell redirection: >, >>, <, 2>, 2>>, 2>&1 work on built-ins and external apps.\n"
+               "  DCL redirection: DEFINE/USER SYS$OUTPUT file (or SYS$ERROR / SYS$INPUT) redirects the next command.\n"
                "  OPEN/NETWORK chan host:port connects to TCP network sockets for READ and WRITE.\n"
                "  INQUIRE symbol [prompt] prompts user interactively; WAIT delta-time pauses execution.\n\n"
                "  SPAWN/NOWAIT launches background jobs; SYNCHRONIZE [entry] waits for completion.\n"
@@ -66,6 +72,43 @@ int HelpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
                "  F$ lexical functions can be used in assignments, conditions, and command text; see HELP LEXICAL.\n\n"
                "  Conditions support .EQ., .NE., .GT., .GE., .LT., .LE., .EQS., .NES.,\n"
                "  .AND., .OR., and .NOT. This is a DCL-compatible subset, not full VMS DCL.\n\n");
+        return 0;
+    }
+
+    if (_stricmp(argv[1], "CLOUD") == 0 || _stricmp(argv[1], "CONTAINERS") == 0) {
+        printf("\nWCL CLOUD & CONTAINER COMMANDS\n\n"
+               "  CONTAINER   Docker / Podman wrapper (LIST, IMAGES, RUN, START, STOP, RESTART, REMOVE,\n"
+               "              LOGS, EXEC, BUILD, PULL, PUSH, INSPECT, PRUNE). Pass /PODMAN or /WSL.\n"
+               "  KUBE        Kubernetes wrapper via kubectl/helm (GET, DESCRIBE, LOGS, APPLY, DELETE,\n"
+               "              EXEC, SCALE, CONTEXT, NAMESPACE, HELM). Pass /NAMESPACE=, /ALL, or /WSL.\n"
+               "  AZURE       Microsoft Azure CLI wrapper (LOGIN, LOGOUT, ACCOUNT, GROUP, VM, STORAGE,\n"
+               "              AKS, ACR, EXEC). Pass /GROUP=, /LOCATION=, /DEVICE_CODE, or /WSL.\n"
+               "  AWS         Amazon Web Services CLI wrapper (IDENTITY, CONFIGURE, S3, EC2, EKS, ECR,\n"
+               "              LAMBDA, EXEC). Pass /REGION=, /PAYLOAD=, or /WSL.\n\n"
+               "  COPY supports s3:// and az:// URIs directly (e.g., COPY file.txt s3://bucket/key).\n"
+               "  SHOW supports CONTAINER, KUBE, AZURE, and AWS status views.\n"
+               "  F$CLOUD(item) queries AWS_REGION, AWS_PROFILE, AZURE_SUB, KUBE_CONTEXT,\n"
+               "  KUBE_NAMESPACE, CONTAINER_ENGINE, and WSL_AVAILABLE.\n"
+               "  All mutating commands support /CONFIRM and /DRYRUN.\n\n");
+        return 0;
+    }
+
+    if (_stricmp(argv[1], "DEVTOOLS") == 0 || _stricmp(argv[1], "BUILD") == 0) {
+        printf("\nWCL DEVELOPER TOOLS (LLVM/CLANG & VS BUILD TOOLS)\n\n"
+               "  CC / CXX      Compile C/C++ via clang.exe / clang++.exe (or cl.exe with /MSVC).\n"
+               "  FORTRAN       Compile Fortran via LLVM flang.exe.\n"
+               "  MACRO         Assemble x64 assembly via llvm-ml64.exe (or ml64.exe with /MSVC).\n"
+               "  LINK          Link objects/libs via lld-link.exe (or link.exe with /MSVC).\n"
+               "  LIBRARY       Manage static libraries via llvm-lib.exe (or lib.exe with /MSVC).\n"
+               "  DEBUG         Launch LLVM lldb.exe on an executable or /IDENTIFICATION=pid.\n"
+               "  MMS           Run build files via nmake.exe or ninja.exe.\n"
+               "  RESOURCE      Compile Windows .rc resources via llvm-rc.exe (or rc.exe with /MSVC).\n"
+               "  FORMAT        Format C/C++ source files via clang-format.exe.\n"
+               "  TIDY          Run static analysis via clang-tidy.exe.\n"
+               "  CMS           DECset CMS-style wrapper around git.exe.\n"
+               "  ANALYZE /OBJECT  Inspect COFF/object files via llvm-readobj.exe / dumpbin.exe.\n"
+               "  ANALYZE /PDB     Inspect PDB symbol files via llvm-pdbutil.exe.\n\n"
+               "  All developer commands support /DRYRUN to preview the underlying invocation.\n\n");
         return 0;
     }
 
@@ -89,7 +132,21 @@ int HelpCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
                "  F$FILE_ATTRIBUTES(file,item)     Returns file attributes (SIZE, SIZE_KB, EOF, DIRECTORY, READONLY).\n"
                "  F$PARSE(file[,field])            Parses Windows path (DEVICE, DIRECTORY, NAME, TYPE).\n"
                "  F$TRNLNM(logical)                Translates a logical name or Windows environment variable.\n"
-               "  F$REGISTRY(key,value[,default])  Reads a Windows Registry value (HKLM, HKCU, HKCR, HKU, HKCC).\n\n"
+               "  F$REGISTRY(key,value[,default])  Reads a Windows Registry value (HKLM, HKCU, HKCR, HKU, HKCC).\n"
+               "  F$TYPE(symbol)                   Returns \"INTEGER\", \"STRING\", or \"\" if undefined.\n"
+               "  F$CVTIME([time[,fmt[,field]]])   Converts/formats timestamps (ABSOLUTE, COMPARISON; YEAR/MONTH/DAY/DATE/TIME/WEEKDAY).\n"
+               "  F$USER()                         Returns current Windows DOMAIN\\User identity.\n"
+               "  F$PROCESS()                      Returns current process image name.\n"
+               "  F$DIRECTORY()                    Returns current working directory.\n"
+               "  F$MODE()                         Returns \"INTERACTIVE\" or \"BATCH\".\n"
+               "  F$MESSAGE(status)                Translates a Win32/status code into message text.\n"
+               "  F$FAO(control[,arg1,...])        Formats output (!AS, !UL, !SL, !XL, !ZL, !AD, !%%T, !%%D, !/, !_, !!).\n"
+               "  F$CVUI(bit,count,string)         Extracts an unsigned integer bit-field from string bytes.\n"
+               "  F$CVSI(bit,count,string)         Extracts a signed integer bit-field from string bytes.\n"
+               "  F$UNIQUE()                       Generates a unique GUID string.\n"
+               "  F$GETQUI(item[,entry-id])        Queries print/job/task queue info (DEFAULT_PRINTER, PRINTER_COUNT, JOB_COUNT, TASK_COUNT, JOB_STATUS).\n"
+               "  F$CLOUD(item)                    Queries cloud/container env (AWS_REGION, AWS_PROFILE, AZURE_SUB, KUBE_CONTEXT, KUBE_NAMESPACE, CONTAINER_ENGINE, WSL_AVAILABLE).\n"
+               "  F$JSON(json_text,dot_path)       Extracts a value from JSON using dot/index paths (e.g., \"a.b.0.c\").\n\n"
                "  F$EDIT supports UPCASE/UPPERCASE, LOWERCASE, TRIM, COLLAPSE (remove whitespace),\n"
                "  COMPRESS (reduce whitespace runs), and UNCOMMENT (remove text from ! onward).\n"
                "  F$ENVIRONMENT supports DEFAULT, INTERACTIVE, JOBTYPE, PROCEDURE, PROMPT,\n"

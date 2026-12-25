@@ -186,10 +186,134 @@ bool BuildMatchedFilePath(const char *pattern, const char *file_name, char *path
     return AppendString(path, capacity, directory) && AppendString(path, capacity, file_name);
 }
 
+static void NormalizeVmsPath(const char *input, char *out, size_t cap) {
+    if (!input || !out || cap == 0) return;
+    out[0] = '\0';
+
+    /* Skip URLs (scheme://...) EXCEPT wsl://distro/path -> \\wsl.localhost\distro\path */
+    if (_strnicmp(input, "wsl://", 6) == 0) {
+        AppendString(out, cap, "\\\\wsl.localhost\\");
+        const char *q = input + 6;
+        size_t cur = strlen(out);
+        while (*q && cur + 1 < cap) {
+            out[cur++] = (*q == '/') ? '\\' : *q;
+            q++;
+        }
+        out[cur] = '\0';
+        return;
+    }
+    if ((input[0] == '\\' && input[1] == '\\') || strstr(input, "://") != NULL) {
+        CopyString(out, cap, input);
+        return;
+    }
+
+    const char *p = input;
+    /* 1. DECnet / VMS-to-UNC: node::share:[dir.sub]file  ->  \\node\share\dir\sub\file */
+    const char *dcolon = strstr(p, "::");
+    if (dcolon && dcolon > p && !strchr(p, '\\') && !strchr(p, '/')) {
+        size_t node_len = (size_t)(dcolon - p);
+        AppendString(out, cap, "\\\\");
+        size_t cur = strlen(out);
+        size_t copy_n = (cur + node_len < cap - 1) ? node_len : (cap - 1 - cur);
+        memcpy(out + cur, p, copy_n);
+        out[cur + copy_n] = '\0';
+        p = dcolon + 2;
+        const char *scolon = strchr(p, ':');
+        if (scolon && scolon > p) {
+            AppendString(out, cap, "\\");
+            size_t sh_len = (size_t)(scolon - p);
+            cur = strlen(out);
+            copy_n = (cur + sh_len < cap - 1) ? sh_len : (cap - 1 - cur);
+            memcpy(out + cur, p, copy_n);
+            out[cur + copy_n] = '\0';
+            p = scolon + 1;
+        }
+        AppendString(out, cap, "\\");
+    }
+
+    /* 2. VMS bracket directory specs: [000000], [.sub], [-.other], [--], [a.b.c] */
+    const char *lb = strchr(p, '[');
+    const char *rb = lb ? strchr(lb + 1, ']') : NULL;
+    if (lb && rb) {
+        /* Append prefix before '[' */
+        size_t pre_len = (size_t)(lb - p);
+        if (pre_len > 0) {
+            size_t cur = strlen(out);
+            size_t copy_n = (cur + pre_len < cap - 1) ? pre_len : (cap - 1 - cur);
+            memcpy(out + cur, p, copy_n);
+            out[cur + copy_n] = '\0';
+        }
+        /* Extract interior between '[' and ']' */
+        char inside[MAX_PATH];
+        size_t in_len = (size_t)(rb - lb - 1);
+        if (in_len >= sizeof(inside)) in_len = sizeof(inside) - 1;
+        memcpy(inside, lb + 1, in_len);
+        inside[in_len] = '\0';
+
+        /* Ensure separator if prefix ended in a drive letter like "C:" or non-slash */
+        size_t olen = strlen(out);
+        if (olen > 0 && out[olen - 1] != '\\' && out[olen - 1] != '/' &&
+            inside[0] != '.' && inside[0] != '-' && strcmp(inside, "000000") != 0) {
+            AppendString(out, cap, "\\");
+        } else if (olen > 0 && out[olen - 1] != '\\' && out[olen - 1] != '/' &&
+                   (inside[0] == '.' || inside[0] == '-')) {
+            AppendString(out, cap, "\\");
+        }
+
+        if (strcmp(inside, "000000") == 0) {
+            if (olen == 0 || (out[olen - 1] != '\\' && out[olen - 1] != '/')) AppendString(out, cap, "\\");
+        } else {
+            const char *q = inside;
+            if (*q == '.') {
+                /* relative subdir [.sub.deep] */
+                AppendString(out, cap, ".\\");
+                q++;
+            } else if (*q == '-') {
+                /* parent dir(s) [-], [--], [-.sub] */
+                bool first = true;
+                while (*q == '-') {
+                    if (!first) AppendString(out, cap, "\\");
+                    AppendString(out, cap, "..");
+                    first = false;
+                    q++;
+                }
+                if (*q == '.') q++;
+                if (*q) AppendString(out, cap, "\\");
+            }
+            for (; *q; ++q) {
+                if (*q == '.') AppendString(out, cap, "\\");
+                else {
+                    char ch[2] = { *q, '\0' };
+                    AppendString(out, cap, ch);
+                }
+            }
+        }
+        /* Append trailing filename/spec after ']' */
+        const char *tail = rb + 1;
+        if (*tail) {
+            olen = strlen(out);
+            if (olen > 0 && out[olen - 1] != '\\' && out[olen - 1] != '/') {
+                AppendString(out, cap, "\\");
+            }
+            AppendString(out, cap, tail);
+        }
+        return;
+    }
+
+    AppendString(out, cap, p);
+}
+
 bool ResolveFileSpecification(ExecutionContext *ctx, const char *file_spec,
     bool output, char *resolved, size_t capacity) {
     char expanded[MAX_PATH];
-    if (!ExpandLogicalName(ctx, file_spec, expanded, sizeof(expanded))) return false;
+    char normalized[MAX_PATH];
+    if (file_spec && (strstr(file_spec, "::") != NULL || _strnicmp(file_spec, "wsl://", 6) == 0)) {
+        NormalizeVmsPath(file_spec, expanded, sizeof(expanded));
+    } else {
+        if (!ExpandLogicalName(ctx, file_spec, expanded, sizeof(expanded))) return false;
+        NormalizeVmsPath(expanded, normalized, sizeof(normalized));
+        CopyString(expanded, sizeof(expanded), normalized);
+    }
 
     char *separator = strrchr(expanded, ';');
     const char *version_text = separator ? separator + 1 : NULL;
@@ -364,7 +488,11 @@ bool CloseProcedureFileChannels(ExecutionContext *ctx, int script_depth) {
 
 void Context_PrintStatus(ExecutionContext *self, char severity, const char *ident, const char *text) {
     /* Standard VMS message format: %SYSTEM-S-NORMAL, message text */
-    printf("%%WCL-%c-%s, %s\n", toupper(severity), ident, text);
+    char sev = (char)toupper((unsigned char)severity);
+    if (self) self->last_severity = sev;
+    FILE *stream = (sev == 'E' || sev == 'F' || sev == 'W') ? stderr : stdout;
+    fprintf(stream, "%%WCL-%c-%s, %s\n", sev, ident, text);
+    fflush(stream);
 }
 
 int ConfirmMutation(ExecutionContext *ctx, const char *operation, const char *target) {

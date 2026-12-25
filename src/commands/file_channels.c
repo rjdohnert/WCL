@@ -212,6 +212,21 @@ int ReadCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
     }
 
     if (channel->is_socket) {
+        int timeout_s = 0;
+        const char *tv = GetQualifierValueByPrefix(quals, "TIMEOUT");
+        if (!tv || !tv[0]) tv = GetQualifierValueByPrefix(quals, "TIME_OUT");
+        if (tv && tv[0]) timeout_s = atoi(tv);
+        if (timeout_s > 0) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(channel->sock, &rfds);
+            struct timeval tv_st = { timeout_s, 0 };
+            int sel = select(0, &rfds, NULL, NULL, &tv_st);
+            if (sel == 0) {
+                ctx->PrintStatus(ctx, 'E', "TIMEOUT", "Timed out waiting for network input");
+                return 1;
+            }
+        }
         char record[WCL_MAX_INPUT] = {0};
         int idx = 0;
         while (idx < (int)sizeof(record) - 1) {
@@ -235,10 +250,42 @@ int ReadCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
         return 0;
     }
 
+    /* Optional /TIMEOUT=secs or /TIME_OUT=secs on interactive SYS$INPUT/SYS$COMMAND */
+    if (channel->stream == stdin && (quals->HasQualifier(quals, "TIMEOUT") || quals->HasQualifier(quals, "TIME_OUT"))) {
+        const char *tv = GetQualifierValueByPrefix(quals, "TIMEOUT");
+        if (!tv || !tv[0]) tv = GetQualifierValueByPrefix(quals, "TIME_OUT");
+        int timeout_s = (tv && tv[0]) ? atoi(tv) : 0;
+        if (timeout_s > 0) {
+            const char *prompt = GetQualifierValueByPrefix(quals, "PROMPT");
+            if (prompt && prompt[0]) { fputs(prompt, stdout); fflush(stdout); }
+            HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+            DWORD wr = WaitForSingleObject(hIn, (DWORD)timeout_s * 1000);
+            if (wr == WAIT_TIMEOUT) {
+                ctx->PrintStatus(ctx, 'E', "TIMEOUT", "Timed out waiting for input");
+                return 1;
+            }
+        }
+    }
+
     char record[WCL_MAX_INPUT];
     if (!fgets(record, sizeof(record), channel->stream)) {
-        ctx->PrintStatus(ctx, 'E', feof(channel->stream) ? "ENDOFFILE" : "READFAIL",
-            feof(channel->stream) ? "End of file reached" : "Unable to read from the file channel");
+        bool is_eof = feof(channel->stream) != 0;
+        if (is_eof && quals->HasQualifier(quals, "END_OF_FILE")) {
+            const char *label = quals->GetQualifierValue(quals, "END_OF_FILE");
+            if (label && label[0]) {
+                CopyString(ctx->pending_branch_label, sizeof(ctx->pending_branch_label), label);
+                return 0;
+            }
+        }
+        if (!is_eof && quals->HasQualifier(quals, "ERROR")) {
+            const char *label = quals->GetQualifierValue(quals, "ERROR");
+            if (label && label[0]) {
+                CopyString(ctx->pending_branch_label, sizeof(ctx->pending_branch_label), label);
+                return 0;
+            }
+        }
+        ctx->PrintStatus(ctx, 'E', is_eof ? "ENDOFFILE" : "READFAIL",
+            is_eof ? "End of file reached" : "Unable to read from the file channel");
         return 1;
     }
     size_t length = strlen(record);
@@ -267,9 +314,10 @@ const char* ReadCmd_GetVerb(ICommand *self) { (void)self; return "READ"; }
 const char* ReadCmd_GetSummary(ICommand *self) { (void)self; return "Reads one record from an open file channel into a symbol."; }
 const char* ReadCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "READ channel symbol\n"
-           "  Reads one line from an OPEN/READ channel into a DCL symbol. End of file is reported as an error status.\n"
-           "  DCL error-handler, record-format, and end-of-file control qualifiers have no direct Windows mapping.";
+    return "READ [/END_OF_FILE=label] [/ERROR=label] channel symbol\n"
+           "  Reads one record from an open input channel into a DCL symbol.\n"
+           "  /END_OF_FILE=label  Branches to label in a command procedure when EOF is reached.\n"
+           "  /ERROR=label        Branches to label on read error.";
 }
 
 static const ICommandVTable ReadCmd_VTable = {
@@ -409,14 +457,27 @@ int WriteCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **arg
     }
     char record[WCL_MAX_INPUT];
     record[0] = '\0';
+    bool prev_was_plus = false;
+    bool first_piece = true;
     for (int i = first_record_argument; i < argc; ++i) {
+        if (strcmp(argv[i], "+") == 0 && i > first_record_argument && i + 1 < argc) {
+            prev_was_plus = true;
+            continue;
+        }
         const char *val = GetSymbol(ctx, argv[i]);
         if (!val) val = ctx->GetLogical(ctx, argv[i]);
-        if (!AppendString(record, sizeof(record), val ? val : argv[i]) ||
-            (i < argc - 1 && !AppendString(record, sizeof(record), " "))) {
+        if (!first_piece && !prev_was_plus) {
+            if (!AppendString(record, sizeof(record), " ")) {
+                ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Output record exceeds the supported length");
+                return 1;
+            }
+        }
+        if (!AppendString(record, sizeof(record), val ? val : argv[i])) {
             ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Output record exceeds the supported length");
             return 1;
         }
+        first_piece = false;
+        prev_was_plus = false;
         if (write_channel && !write_channel->is_socket && write_channel->readable &&
             fseek(write_channel->stream, 0, SEEK_CUR) != 0) {
             ctx->PrintStatus(ctx, 'E', "WRITEFAIL", "Unable to synchronize the update file channel");
@@ -454,10 +515,10 @@ const char* WriteCmd_GetVerb(ICommand *self) { (void)self; return "WRITE"; }
 const char* WriteCmd_GetSummary(ICommand *self) { (void)self; return "Writes a record to an open file channel or standard output."; }
 const char* WriteCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "WRITE [channel] string-expression ...\n"
-           "  Writes a record to an open output channel, SYS$OUTPUT, or SYS$ERROR. Without a channel, writes to the host console.\n"
-           "  WCL extensions: /CONFIRM prompts Y/N before writing; /DRYRUN previews without writing.\n"
-           "  DCL error-handler and record-control qualifiers have no direct Windows mapping and are rejected.";
+    return "WRITE [channel] string-expression [+ string-expression ...]\n"
+           "  Writes a record to an open output channel, SYS$OUTPUT, or SYS$ERROR.\n"
+           "  Supports DCL '+' string concatenation and symbol/logical lookup.\n"
+           "  WCL extensions: /CONFIRM prompts Y/N before writing; /DRYRUN previews without writing.";
 }
 
 static const ICommandVTable WriteCmd_VTable = {

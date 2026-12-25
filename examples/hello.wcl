@@ -1,0 +1,10 @@
+$! ============================================================================
+$! hello.wcl - Sample native WCL script (avoids legacy MS-DOS .COM collisions)
+$! Usage: hello.wcl [name]   or   @hello.wcl [name]
+$! ============================================================================
+$ NAME = P1
+$ IF NAME .EQS. "" THEN NAME = F$USER()
+$ WRITE SYS$OUTPUT "Hello from WCL 9.5-2026, " + NAME + "!"
+$ WRITE SYS$OUTPUT "Current dir: " + F$DIRECTORY()
+$ WRITE SYS$OUTPUT "WSL path:    " + F$PARSE(F$DIRECTORY(), "WSL")
+$ EXIT 0

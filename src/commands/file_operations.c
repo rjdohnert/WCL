@@ -448,6 +448,52 @@ int CopyCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv
         return 1;
     }
 
+    /* Cloud storage copy: s3://... and az://... */
+    if (_strnicmp(argv[1], "s3://", 5) == 0 || _strnicmp(argv[2], "s3://", 5) == 0) {
+        char cmd[WCL_MAX_INPUT];
+        snprintf(cmd, sizeof(cmd), "aws.exe s3 cp \"%s\" \"%s\"", argv[1], argv[2]);
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            ReportDryRun(ctx, "execute", cmd);
+            return 0;
+        }
+        return LaunchExternalApplication(ctx, cmd);
+    }
+    if (_strnicmp(argv[1], "az://", 5) == 0 || _strnicmp(argv[2], "az://", 5) == 0) {
+        char cmd[WCL_MAX_INPUT];
+        bool upload = (_strnicmp(argv[2], "az://", 5) == 0);
+        const char *uri = upload ? argv[2] + 5 : argv[1] + 5;
+        const char *local_file = upload ? argv[1] : argv[2];
+        const char *slash = strchr(uri, '/');
+        char container[128] = {0};
+        char blob[MAX_PATH] = {0};
+        if (slash) {
+            size_t clen = (size_t)(slash - uri);
+            if (clen >= sizeof(container)) clen = sizeof(container) - 1;
+            memcpy(container, uri, clen);
+            container[clen] = '\0';
+            CopyString(blob, sizeof(blob), slash + 1);
+        } else {
+            CopyString(container, sizeof(container), uri);
+            const char *base = strrchr(local_file, '\\');
+            if (!base) base = strrchr(local_file, '/');
+            CopyString(blob, sizeof(blob), base ? base + 1 : local_file);
+        }
+        if (upload) {
+            snprintf(cmd, sizeof(cmd),
+                "az.cmd storage blob upload --container-name \"%s\" --name \"%s\" --file \"%s\" --overwrite",
+                container, blob, local_file);
+        } else {
+            snprintf(cmd, sizeof(cmd),
+                "az.cmd storage blob download --container-name \"%s\" --name \"%s\" --file \"%s\"",
+                container, blob, local_file);
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            ReportDryRun(ctx, "execute", cmd);
+            return 0;
+        }
+        return LaunchExternalApplication(ctx, cmd);
+    }
+
     if (_strnicmp(argv[1], "http://", 7) == 0 ||
         _strnicmp(argv[1], "https://", 8) == 0 ||
         _strnicmp(argv[1], "ftp://", 6) == 0) {
@@ -765,6 +811,47 @@ typedef struct DeleteCommand {
     struct ICommand base;
 } DeleteCommand;
 
+static bool DeleteDirectoryTreeRecursive(const char *dir_path, bool log, int *files_out, int *dirs_out) {
+    char pat[MAX_PATH];
+    int plen = snprintf(pat, sizeof(pat), "%s\\*", dir_path);
+    if (plen < 0 || (size_t)plen >= sizeof(pat)) return false;
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind = FindFirstFileA(pat, &fd);
+    bool ok = true;
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char child[MAX_PATH];
+            int clen = snprintf(child, sizeof(child), "%s\\%s", dir_path, fd.cFileName);
+            if (clen < 0 || (size_t)clen >= sizeof(child)) { ok = false; continue; }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!DeleteDirectoryTreeRecursive(child, log, files_out, dirs_out)) ok = false;
+            } else {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+                    SetFileAttributesA(child, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+                }
+                if (DeleteFileA(child)) {
+                    if (files_out) (*files_out)++;
+                    if (log) printf("%s deleted\n", child);
+                } else {
+                    ok = false;
+                }
+            }
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+    DWORD attr = GetFileAttributesA(dir_path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesA(dir_path, attr & ~FILE_ATTRIBUTE_READONLY);
+    }
+    if (RemoveDirectoryA(dir_path)) {
+        if (dirs_out) (*dirs_out)++;
+        if (log) printf("%s removed\n", dir_path);
+        return ok;
+    }
+    return false;
+}
+
 int DeleteCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
     if (quals->HasQualifier(quals, "ENTRY")) {
@@ -850,7 +937,42 @@ int DeleteCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
         return 1;
     }
     if (quals->HasQualifier(quals, "DRYRUN")) {
-        ReportDryRun(ctx, "delete", target);
+        ReportDryRun(ctx,
+            quals->HasQualifier(quals, "TREE") ? "remove directory tree" :
+            quals->HasQualifier(quals, "DIRECTORY") ? "remove directory" : "delete",
+            target);
+        return 0;
+    }
+
+    if (quals->HasQualifier(quals, "DIRECTORY") || quals->HasQualifier(quals, "TREE")) {
+        DWORD attr = GetFileAttributesA(target);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            ctx->PrintStatus(ctx, 'E', "NODIR", "Specified path is not an existing directory");
+            return 1;
+        }
+        bool recursive = quals->HasQualifier(quals, "TREE");
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, recursive ? "Remove directory tree" : "Remove directory", target);
+            if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        }
+        if (recursive) {
+            int files_del = 0, dirs_del = 0;
+            bool ok = DeleteDirectoryTreeRecursive(target, quals->HasQualifier(quals, "LOG"), &files_del, &dirs_del);
+            if (!ok) {
+                ctx->PrintStatus(ctx, 'E', "RMDIRFAIL", "One or more entries could not be removed from directory tree");
+                return 1;
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Removed %d file(s) and %d directory(ies)", files_del, dirs_del);
+            ctx->PrintStatus(ctx, 'S', "DELETED", msg);
+            return 0;
+        }
+        if (!RemoveDirectoryA(target)) {
+            ctx->PrintStatus(ctx, 'E', "RMDIRFAIL", "Unable to remove directory (is it empty? use /TREE for recursive removal)");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "LOG")) printf("%s removed\n", target);
+        ctx->PrintStatus(ctx, 'S', "DELETED", "Directory successfully removed");
         return 0;
     }
 
@@ -927,15 +1049,17 @@ const char* DeleteCmd_GetVerb(ICommand *self) { (void)self; return "DELETE"; }
 const char* DeleteCmd_GetSummary(ICommand *self) { (void)self; return "Removes file entries from directories."; }
 const char* DeleteCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "DELETE file-spec | DELETE/ENTRY[/CONFIRM] WCL-task-id\n"
+    return "DELETE file-spec | DELETE/DIRECTORY dir | DELETE/TREE dir | DELETE/ENTRY[/CONFIRM] WCL-task-id\n"
            "  An exact name without a version selects the latest version; wildcard file specifications delete all matches.\n"
            "  Qualifiers:\n"
+           "    /DIRECTORY  Removes an empty directory (also aliased as RMDIR).\n"
+           "    /TREE       Recursively removes a directory and all of its contents (also RMDIR /TREE).\n"
            "    /CONFIRM    Prompts Y/N before each deletion; noninteractive requests fail closed.\n"
            "    /NOCONFIRM  Performs the deletion without prompting (DCL-style default).\n"
            "    /LOG        Reports each deleted target; /NOLOG is the default.\n"
            "    /DRYRUN     WCL extension: previews matching targets and performs no deletion.\n"
            "    /SYMBOL     Deletes matching DCL symbols instead of files.\n"
-           "      /ENTRY      WCL extension: deletes only a task with the WCL-generated identifier shown by SHOW QUEUE.\n"
+           "    /ENTRY      WCL extension: deletes only a task with the WCL-generated identifier shown by SHOW QUEUE.\n"
            "  VMS file-date, ACL, protection, and queue-specific qualifiers without a Windows mapping are rejected.";
 }
 
@@ -1448,6 +1572,75 @@ static const ICommandVTable PrintCmd_VTable = {
     PrintCmd_GetHelp
 };
 
+typedef struct MkdirCommand { struct ICommand base; } MkdirCommand;
+static int MkdirCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc < 2) { ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: MKDIR <dir> [/LOG] [/CONFIRM] [/DRYRUN]"); return 1; }
+    char target[MAX_PATH];
+    if (!ExpandLogicalName(ctx, argv[1], target, sizeof(target))) {
+        ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Expanded directory specification exceeds the supported length");
+        return 1;
+    }
+    if (quals->HasQualifier(quals, "DRYRUN")) { ReportDryRun(ctx, "create directory", target); return 0; }
+    if (quals->HasQualifier(quals, "CONFIRM") && ConfirmMutation(ctx, "Create directory", target) <= 0) return 0;
+    if (!CreateDirectoryA(target, NULL)) {
+        ctx->PrintStatus(ctx, 'E', "MKDIRFAIL", "Unable to create specified directory");
+        return 1;
+    }
+    if (quals->HasQualifier(quals, "LOG")) printf("Directory %s created\n", target);
+    ctx->PrintStatus(ctx, 'S', "CREATED", "Directory successfully created");
+    return 0;
+}
+static const char* MkdirCmd_GetVerb(ICommand *self) { (void)self; return "MKDIR"; }
+static const char* MkdirCmd_GetSummary(ICommand *self) { (void)self; return "Creates a directory (alias for CREATE /DIRECTORY)."; }
+static const char* MkdirCmd_GetHelp(ICommand *self) { (void)self; return "MKDIR <dir> [/LOG] [/CONFIRM] [/DRYRUN]\n  Creates a directory (alias for CREATE /DIRECTORY)."; }
+static const ICommandVTable MkdirCmd_VTable = { { NULL, NULL }, MkdirCmd_Execute, MkdirCmd_GetVerb, MkdirCmd_GetSummary, MkdirCmd_GetHelp };
+
+typedef struct RmdirCommand { struct ICommand base; } RmdirCommand;
+static int RmdirCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc < 2) { ctx->PrintStatus(ctx, 'E', "INSFARG", "Usage: RMDIR <dir> [/TREE] [/LOG] [/CONFIRM] [/DRYRUN]"); return 1; }
+    char target[MAX_PATH];
+    if (!ExpandLogicalName(ctx, argv[1], target, sizeof(target))) {
+        ctx->PrintStatus(ctx, 'E', "SPEC2LONG", "Expanded directory specification exceeds the supported length");
+        return 1;
+    }
+    bool recursive = quals->HasQualifier(quals, "TREE");
+    if (quals->HasQualifier(quals, "DRYRUN")) {
+        ReportDryRun(ctx, recursive ? "remove directory tree" : "remove directory", target);
+        return 0;
+    }
+    DWORD attr = GetFileAttributesA(target);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        ctx->PrintStatus(ctx, 'E', "NODIR", "Specified path is not an existing directory");
+        return 1;
+    }
+    if (quals->HasQualifier(quals, "CONFIRM") &&
+        ConfirmMutation(ctx, recursive ? "Remove directory tree" : "Remove directory", target) <= 0) return 0;
+    if (recursive) {
+        int files_del = 0, dirs_del = 0;
+        if (!DeleteDirectoryTreeRecursive(target, quals->HasQualifier(quals, "LOG"), &files_del, &dirs_del)) {
+            ctx->PrintStatus(ctx, 'E', "RMDIRFAIL", "One or more entries could not be removed from directory tree");
+            return 1;
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Removed %d file(s) and %d directory(ies)", files_del, dirs_del);
+        ctx->PrintStatus(ctx, 'S', "DELETED", msg);
+        return 0;
+    }
+    if (!RemoveDirectoryA(target)) {
+        ctx->PrintStatus(ctx, 'E', "RMDIRFAIL", "Unable to remove directory (is it empty? use /TREE for recursive removal)");
+        return 1;
+    }
+    if (quals->HasQualifier(quals, "LOG")) printf("%s removed\n", target);
+    ctx->PrintStatus(ctx, 'S', "DELETED", "Directory successfully removed");
+    return 0;
+}
+static const char* RmdirCmd_GetVerb(ICommand *self) { (void)self; return "RMDIR"; }
+static const char* RmdirCmd_GetSummary(ICommand *self) { (void)self; return "Removes an empty directory or directory tree (alias for DELETE /DIRECTORY)."; }
+static const char* RmdirCmd_GetHelp(ICommand *self) { (void)self; return "RMDIR <dir> [/TREE] [/LOG] [/CONFIRM] [/DRYRUN]\n  Removes an empty directory, or recursively with /TREE."; }
+static const ICommandVTable RmdirCmd_VTable = { { NULL, NULL }, RmdirCmd_Execute, RmdirCmd_GetVerb, RmdirCmd_GetSummary, RmdirCmd_GetHelp };
+
 void RegisterFileOperationCommands(CommandRegistry *registry) {
     static TypeCommand type = { { &TypeCmd_VTable, 1 } };
     static CopyCommand copy = { { &CopyCmd_VTable, 1 } };
@@ -1457,6 +1650,8 @@ void RegisterFileOperationCommands(CommandRegistry *registry) {
     static SearchCommand search = { { &SearchCmd_VTable, 1 } };
     static AppendCommand append = { { &AppendCmd_VTable, 1 } };
     static PrintCommand print = { { &PrintCmd_VTable, 1 } };
+    static MkdirCommand mkdir_cmd = { { &MkdirCmd_VTable, 1 } };
+    static RmdirCommand rmdir_cmd = { { &RmdirCmd_VTable, 1 } };
     registry->Register(registry, (ICommand*)&type);
     registry->Register(registry, (ICommand*)&copy);
     registry->Register(registry, (ICommand*)&delete_command);
@@ -1465,5 +1660,7 @@ void RegisterFileOperationCommands(CommandRegistry *registry) {
     registry->Register(registry, (ICommand*)&search);
     registry->Register(registry, (ICommand*)&append);
     registry->Register(registry, (ICommand*)&print);
+    registry->Register(registry, (ICommand*)&mkdir_cmd);
+    registry->Register(registry, (ICommand*)&rmdir_cmd);
 }
 

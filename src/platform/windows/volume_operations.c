@@ -150,6 +150,24 @@ int UnsupportedCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         printf("Windows does not provide a safe direct equivalent of OpenVMS ALLOCATE here.\n");
         return 0;
     }
+    if (_stricmp(command->verb, "DEALLOCATE") == 0) {
+        if (argc != 2) {
+            ctx->PrintStatus(ctx, 'E', "INSFARG", "DEALLOCATE requires a Windows drive letter or /ALL");
+            return 1;
+        }
+        char root[4];
+        if (!ResolveDriveRoot(argv[1], root, sizeof(root)) ||
+            GetDriveTypeA(root) == DRIVE_NO_ROOT_DIR) {
+            ctx->PrintStatus(ctx, 'E', "BADDEVICE", "Windows drive was not found");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            ReportDryRun(ctx, "release Windows volume reference", root);
+            return 0;
+        }
+        printf("Windows mapping for %s: no exclusive device lease was held; nothing to release.\n", root);
+        return 0;
+    }
     if (_stricmp(command->verb, "MOUNT") == 0) {
         if (argc != 3) {
             ctx->PrintStatus(ctx, 'E', "INSFARG",
@@ -245,6 +263,14 @@ void RegisterVolumeCommands(CommandRegistry *registry) {
         "  an OpenVMS process-exclusive device allocation. It does not reserve the drive.\n"
         "  WCL /DRYRUN extension previews the access check. DCL generic/shared/physical allocation qualifiers are not mapped."
     };
+    static UnsupportedCommand deallocate = {
+        { &UnsupportedCmd_VTable, 1 }, "DEALLOCATE",
+        "Releases a device reference (companion to ALLOCATE).",
+        "DEALLOCATE device [/DRYRUN]\n"
+        "  Companion to ALLOCATE. Windows has no process-exclusive device lease to release;\n"
+        "  verifies the drive letter is present and reports that no lease was held.\n"
+        "  WCL extension: /DRYRUN previews the check."
+    };
     static UnsupportedCommand mount = {
         { &UnsupportedCmd_VTable, 1 }, "MOUNT",
         "Adds a Windows volume mount point; not OpenVMS volume mounting.",
@@ -273,6 +299,7 @@ void RegisterVolumeCommands(CommandRegistry *registry) {
         "  initialization qualifiers have no direct mapping and are rejected. Windows formatting is not identical to OpenVMS volume initialization."
     };
     registry->Register(registry, (ICommand*)&allocate);
+    registry->Register(registry, (ICommand*)&deallocate);
     registry->Register(registry, (ICommand*)&mount);
     registry->Register(registry, (ICommand*)&dismount);
     registry->Register(registry, (ICommand*)&initialize);

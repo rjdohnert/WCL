@@ -571,12 +571,339 @@ int CreateScheduledTask(ExecutionContext *ctx, const char *procedure, int parame
     return 0;
 }
 
+static bool GetJobsDatPath(char *out, size_t cap) {
+    char base[MAX_PATH] = {0};
+    if (!GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof(base))) return false;
+    if (!AppendString(base, sizeof(base), "\\WCL")) return false;
+    CreateDirectoryA(base, NULL);
+    if (!AppendString(base, sizeof(base), "\\jobs.dat")) return false;
+    CopyString(out, cap, base);
+    return true;
+}
+
+static bool IsPidRunning(DWORD pid) {
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    return ok && code == STILL_ACTIVE;
+}
+
+int GetPersistedBatchJobsCount(bool prune) {
+    char path[MAX_PATH];
+    if (!GetJobsDatPath(path, sizeof(path))) return 0;
+    FILE *f = NULL;
+    if (fopen_s(&f, path, "r") != 0 || !f) return 0;
+    char *kept[128];
+    int kept_count = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char copy[1024];
+        CopyString(copy, sizeof(copy), line);
+        char *ctx_tok = NULL;
+        char *id_s = strtok_s(copy, "|", &ctx_tok);
+        char *pid_s = strtok_s(NULL, "|", &ctx_tok);
+        if (!id_s || !pid_s) continue;
+        DWORD pid = (DWORD)strtoul(pid_s, NULL, 10);
+        if (IsPidRunning(pid) && kept_count < 128) {
+            kept[kept_count++] = _strdup(line);
+        }
+    }
+    fclose(f);
+    if (prune) {
+        FILE *wf = NULL;
+        if (fopen_s(&wf, path, "w") == 0 && wf) {
+            for (int i = 0; i < kept_count; ++i) fputs(kept[i], wf);
+            fclose(wf);
+        }
+    }
+    for (int i = 0; i < kept_count; ++i) free(kept[i]);
+    return kept_count;
+}
+
+bool CancelPersistedBatchJob(int entry_id) {
+    if (entry_id <= 0) return false;
+    char path[MAX_PATH];
+    if (!GetJobsDatPath(path, sizeof(path))) return false;
+    FILE *f = NULL;
+    if (fopen_s(&f, path, "r") != 0 || !f) return false;
+    char *kept[128];
+    int kept_count = 0;
+    bool cancelled = false;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char copy[1024];
+        CopyString(copy, sizeof(copy), line);
+        char *ctx_tok = NULL;
+        char *id_s = strtok_s(copy, "|", &ctx_tok);
+        char *pid_s = strtok_s(NULL, "|", &ctx_tok);
+        if (!id_s || !pid_s) continue;
+        int id = atoi(id_s);
+        DWORD pid = (DWORD)strtoul(pid_s, NULL, 10);
+        if (id == entry_id && !cancelled) {
+            HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            if (h) { TerminateProcess(h, 1); CloseHandle(h); cancelled = true; }
+            continue;
+        }
+        if (IsPidRunning(pid) && kept_count < 128) {
+            kept[kept_count++] = _strdup(line);
+        }
+    }
+    fclose(f);
+    FILE *wf = NULL;
+    if (fopen_s(&wf, path, "w") == 0 && wf) {
+        for (int i = 0; i < kept_count; ++i) fputs(kept[i], wf);
+        fclose(wf);
+    }
+    for (int i = 0; i < kept_count; ++i) free(kept[i]);
+    return cancelled;
+}
+
+static void PersistImmediateJob(int entry_id, DWORD pid, const char *job_name, const char *log_path) {
+    char base[MAX_PATH];
+    if (!GetJobsDatPath(base, sizeof(base))) return;
+    FILE *f = NULL;
+    if (fopen_s(&f, base, "a") != 0 || !f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fprintf(f, "%d|%lu|%04d-%02d-%02dT%02d:%02d:%02d|%s|%s\n",
+        entry_id, (unsigned long)pid,
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        job_name ? job_name : "", log_path ? log_path : "");
+    fclose(f);
+}
+
+static int SubmitRecurringTask(ExecutionContext *ctx, const char *proc_spec,
+    const char *schedule, const char *modifier, int param_count, char **params, QualifierList *quals) {
+    char proc_path[MAX_PATH];
+    if (!ResolveFileSpecification(ctx, proc_spec, false, proc_path, sizeof(proc_path))) {
+        ctx->PrintStatus(ctx, 'E', "BADSPEC", "Unable to resolve procedure file specification");
+        return 1;
+    }
+    char wcl_exe[MAX_PATH];
+    if (!GetModuleFileNameA(NULL, wcl_exe, sizeof(wcl_exe))) {
+        ctx->PrintStatus(ctx, 'E', "SUBMITFAIL", "Unable to locate WCL executable");
+        return 1;
+    }
+    char task_name[128];
+    if (quals->HasQualifier(quals, "NAME")) {
+        snprintf(task_name, sizeof(task_name), "WCL_%s", quals->GetQualifierValue(quals, "NAME"));
+    } else {
+        snprintf(task_name, sizeof(task_name), "WCL_REC_%lu", (unsigned long)GetTickCount64());
+    }
+    char tr_cmd[WCL_MAX_INPUT];
+    snprintf(tr_cmd, sizeof(tr_cmd), "\\\"%s\\\" \\\"@%s\\\"", wcl_exe, proc_path);
+    for (int i = 0; i < param_count && i < 8; ++i) {
+        AppendString(tr_cmd, sizeof(tr_cmd), " ");
+        if (strchr(params[i], ' ')) {
+            AppendString(tr_cmd, sizeof(tr_cmd), "\\\"");
+            AppendString(tr_cmd, sizeof(tr_cmd), params[i]);
+            AppendString(tr_cmd, sizeof(tr_cmd), "\\\"");
+        } else {
+            AppendString(tr_cmd, sizeof(tr_cmd), params[i]);
+        }
+    }
+    if (quals->HasQualifier(quals, "LOG_FILE")) {
+        AppendString(tr_cmd, sizeof(tr_cmd), " >> \\\"");
+        AppendString(tr_cmd, sizeof(tr_cmd), quals->GetQualifierValue(quals, "LOG_FILE"));
+        AppendString(tr_cmd, sizeof(tr_cmd), "\\\" 2>&1");
+    }
+    char cmd[WCL_MAX_INPUT];
+    if (modifier && modifier[0]) {
+        snprintf(cmd, sizeof(cmd),
+            "schtasks /create /tn \"%s\" /tr \"%s\" /sc %s /mo %s /f",
+            task_name, tr_cmd, schedule, modifier);
+    } else {
+        snprintf(cmd, sizeof(cmd),
+            "schtasks /create /tn \"%s\" /tr \"%s\" /sc %s /f",
+            task_name, tr_cmd, schedule);
+    }
+    if (quals->HasQualifier(quals, "DRYRUN")) {
+        ReportDryRun(ctx, "execute", cmd);
+        return 0;
+    }
+    return LaunchExternalApplication(ctx, cmd);
+}
+
+static int SubmitImmediateJob(ExecutionContext *ctx, const char *proc_spec,
+    int param_count, char **params, QualifierList *quals) {
+    char proc_path[MAX_PATH];
+    if (!ResolveFileSpecification(ctx, proc_spec, false, proc_path, sizeof(proc_path))) {
+        ctx->PrintStatus(ctx, 'E', "BADSPEC", "Unable to resolve procedure file specification");
+        return 1;
+    }
+    if (GetFileAttributesA(proc_path) == INVALID_FILE_ATTRIBUTES) {
+        ctx->PrintStatus(ctx, 'E', "FNF", "Procedure file not found");
+        return 1;
+    }
+
+    char wcl_exe[MAX_PATH];
+    if (!GetModuleFileNameA(NULL, wcl_exe, sizeof(wcl_exe))) {
+        ctx->PrintStatus(ctx, 'E', "SUBMITFAIL", "Unable to locate WCL executable");
+        return 1;
+    }
+
+    /* Determine log file (default <proc>.LOG unless /NOLOG_FILE) */
+    bool no_log = quals->HasQualifier(quals, "NOLOG_FILE");
+    char log_path[MAX_PATH] = {0};
+    if (!no_log) {
+        if (quals->HasQualifier(quals, "LOG_FILE")) {
+            CopyString(log_path, sizeof(log_path), quals->GetQualifierValue(quals, "LOG_FILE"));
+        } else {
+            CopyString(log_path, sizeof(log_path), proc_path);
+            char *semi = strrchr(log_path, ';');
+            if (semi) *semi = '\0';
+            char *dot = strrchr(log_path, '.');
+            char *slash = strrchr(log_path, '\\');
+            if (dot && (!slash || dot > slash)) *dot = '\0';
+            AppendString(log_path, sizeof(log_path), ".LOG");
+        }
+    }
+
+    char job_name[128];
+    if (quals->HasQualifier(quals, "NAME")) {
+        CopyString(job_name, sizeof(job_name), quals->GetQualifierValue(quals, "NAME"));
+    } else {
+        const char *base = strrchr(proc_path, '\\');
+        CopyString(job_name, sizeof(job_name), base ? base + 1 : proc_path);
+    }
+
+    if (quals->HasQualifier(quals, "HOLD")) {
+        printf("%%SUBMIT-I-HELD, Job %s placed on hold (no process started)\n", job_name);
+        return 0;
+    }
+
+    char cmd[WCL_MAX_INPUT];
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"@%s\"", wcl_exe, proc_path);
+    for (int i = 0; i < param_count && i < 8; ++i) {
+        AppendString(cmd, sizeof(cmd), " ");
+        if (strchr(params[i], ' ')) {
+            AppendString(cmd, sizeof(cmd), "\"");
+            AppendString(cmd, sizeof(cmd), params[i]);
+            AppendString(cmd, sizeof(cmd), "\"");
+        } else {
+            AppendString(cmd, sizeof(cmd), params[i]);
+        }
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hLog = INVALID_HANDLE_VALUE;
+    if (!no_log && log_path[0]) {
+        hLog = CreateFileA(log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (hLog != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+
+    DWORD pri_flags = 0;
+    if (quals->HasQualifier(quals, "PRIORITY")) {
+        long p = atol(quals->GetQualifierValue(quals, "PRIORITY"));
+        if (p <= 4) pri_flags = IDLE_PRIORITY_CLASS;
+        else if (p >= 13) pri_flags = HIGH_PRIORITY_CLASS;
+        else if (p >= 10) pri_flags = ABOVE_NORMAL_PRIORITY_CLASS;
+        else if (p <= 6) pri_flags = BELOW_NORMAL_PRIORITY_CLASS;
+    }
+
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, hLog != INVALID_HANDLE_VALUE,
+        pri_flags | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+        ctx->PrintStatus(ctx, 'E', "SUBMITFAIL", "Unable to launch immediate batch procedure");
+        return 1;
+    }
+    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    CloseHandle(pi.hThread);
+
+    int entry_id = ctx->background_job_count + 1;
+    if (ctx->background_job_count < 32) {
+        WclBackgroundJob *job = &ctx->background_jobs[ctx->background_job_count++];
+        job->entry_id = entry_id;
+        job->pid = pi.dwProcessId;
+        job->hProcess = pi.hProcess;
+        CopyString(job->command, sizeof(job->command), job_name);
+        GetLocalTime(&job->started);
+        job->active = true;
+    } else {
+        CloseHandle(pi.hProcess);
+    }
+
+    char entry_str[16];
+    snprintf(entry_str, sizeof(entry_str), "%d", entry_id);
+    SetSymbol(ctx, "$ENTRY", entry_str);
+    PersistImmediateJob(entry_id, pi.dwProcessId, job_name, no_log ? "" : log_path);
+
+    if (no_log) {
+        printf("Job %s (queue SYS$BATCH, entry %d) started on PID %lu\n",
+            job_name, entry_id, (unsigned long)pi.dwProcessId);
+    } else {
+        printf("Job %s (queue SYS$BATCH, entry %d) started on PID %lu (log: %s)\n",
+            job_name, entry_id, (unsigned long)pi.dwProcessId, log_path);
+    }
+    return 0;
+}
+
 int SubmitCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
     (void)self;
     if (argc < 2) {
         ctx->PrintStatus(ctx, 'E', "INSFARG", "SUBMIT requires a procedure file specification");
         return 1;
     }
+    /* Parse optional /PARAMETERS=(p1,p2,...) before dispatch */
+    int eff_argc = argc - 2;
+    char *eff_argv_buf[8] = {0};
+    char **eff_argv = argv + 2;
+    if (quals->HasQualifier(quals, "PARAMETERS")) {
+        const char *pv = quals->GetQualifierValue(quals, "PARAMETERS");
+        if (pv && pv[0]) {
+            char tmp[MAX_PATH];
+            CopyString(tmp, sizeof(tmp), pv);
+            char *s = tmp;
+            if (*s == '(') s++;
+            size_t tlen = strlen(s);
+            if (tlen > 0 && s[tlen - 1] == ')') s[tlen - 1] = '\0';
+            int cnt = 0;
+            char *strtok_ctx = NULL;
+            char *tok = strtok_s(s, ",", &strtok_ctx);
+            while (tok && cnt < 8) {
+                eff_argv_buf[cnt++] = _strdup(TrimWhitespace(tok));
+                tok = strtok_s(NULL, ",", &strtok_ctx);
+            }
+            if (cnt > 0) { eff_argc = cnt; eff_argv = eff_argv_buf; }
+        }
+    }
+
+    /* Check recurring schedule qualifiers (/DAILY, /WEEKLY, /EVERY=mins) */
+    if (quals->HasQualifier(quals, "DAILY")) {
+        int rrc = SubmitRecurringTask(ctx, argv[1], "DAILY", NULL, eff_argc, eff_argv, quals);
+        for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+        return rrc;
+    }
+    if (quals->HasQualifier(quals, "WEEKLY")) {
+        int rrc = SubmitRecurringTask(ctx, argv[1], "WEEKLY", NULL, eff_argc, eff_argv, quals);
+        for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+        return rrc;
+    }
+    if (quals->HasQualifier(quals, "EVERY")) {
+        const char *ev = quals->GetQualifierValue(quals, "EVERY");
+        int rrc = SubmitRecurringTask(ctx, argv[1], "MINUTE", (ev && ev[0]) ? ev : "60", eff_argc, eff_argv, quals);
+        for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+        return rrc;
+    }
+
     const char *scheduled_time = NULL;
     for (int i = 0; i < quals->count; ++i) {
         if (MatchesPrefix(quals->items[i].name, "AT") ||
@@ -585,39 +912,62 @@ int SubmitCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **ar
             break;
         }
     }
-    if (!scheduled_time) {
-        ctx->PrintStatus(ctx, 'E', "IVQUAL", "Specify exactly one /AFTER=YYYY-MM-DDTHH:MM time");
-        return 1;
+    if (scheduled_time) {
+        char boundary[32];
+        if (!ParseSubmitTime(scheduled_time, boundary, sizeof(boundary))) {
+            for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+            ctx->PrintStatus(ctx, 'E', "BADTIME", "Use a valid future local time in YYYY-MM-DDTHH:MM format");
+            return 1;
+        }
+        if (quals->HasQualifier(quals, "DRYRUN")) {
+            for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+            ReportDryRun(ctx, "schedule procedure", argv[1]);
+            return 0;
+        }
+        if (quals->HasQualifier(quals, "CONFIRM")) {
+            int confirmed = ConfirmMutation(ctx, "Schedule procedure", argv[1]);
+            if (confirmed <= 0) {
+                for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+                return confirmed < 0 ? 1 : 0;
+            }
+        }
+        int crc = CreateScheduledTask(ctx, argv[1], eff_argc, eff_argv, scheduled_time);
+        for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+        return crc;
     }
-    char boundary[32];
-    if (!ParseSubmitTime(scheduled_time, boundary, sizeof(boundary))) {
-        ctx->PrintStatus(ctx, 'E', "BADTIME", "Use a valid future local time in YYYY-MM-DDTHH:MM format");
-        return 1;
-    }
+
+    /* Immediate batch execution */
     if (quals->HasQualifier(quals, "DRYRUN")) {
-        ReportDryRun(ctx, "schedule procedure", argv[1]);
+        ReportDryRun(ctx, "submit immediate batch job", argv[1]);
+        for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
         return 0;
     }
     if (quals->HasQualifier(quals, "CONFIRM")) {
-        int confirmed = ConfirmMutation(ctx, "Schedule procedure", argv[1]);
-        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+        int confirmed = ConfirmMutation(ctx, "Submit batch procedure", argv[1]);
+        if (confirmed <= 0) {
+            for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+            return confirmed < 0 ? 1 : 0;
+        }
     }
-    return CreateScheduledTask(ctx, argv[1], argc - 2, argv + 2, scheduled_time);
+    int rc = SubmitImmediateJob(ctx, argv[1], eff_argc, eff_argv, quals);
+    for (int i = 0; i < 8; ++i) free(eff_argv_buf[i]);
+    return rc;
 }
 
 const char* SubmitCmd_GetVerb(ICommand *self) { (void)self; return "SUBMIT"; }
-const char* SubmitCmd_GetSummary(ICommand *self) { (void)self; return "Schedules a one-time command procedure with Windows Task Scheduler."; }
+const char* SubmitCmd_GetSummary(ICommand *self) { (void)self; return "Submits a command procedure immediately or via Windows Task Scheduler."; }
 const char* SubmitCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "SUBMIT procedure [P1 ... P8] /AFTER=YYYY-MM-DDTHH:MM\n"
-           "  Creates a one-time local Windows Task Scheduler task for the specified future local time.\n"
-           "  It runs the procedure as the current user at the current working directory, with least privilege,\n"
-           "  only while that user is logged on. No credentials or DCL batch log are stored; write procedure output\n"
-           "  to files when it must be retained. Use SHOW QUEUE to list and DELETE/ENTRY to cancel WCL jobs.\n"
-           "  /CONFIRM prompts Y/N before creating the task; WCL /DRYRUN previews without scheduling.\n"
-           "  /AFTER is the DCL delayed-start qualifier; WCL also accepts /AT as a synonymous extension.\n"
-           "  Only YYYY-MM-DDTHH:MM future local times map to this Windows schedule. Recurring and elevated jobs,\n"
-           "  and the other OpenVMS batch queue controls, are unsupported.";
+    return "SUBMIT procedure [P1 ... P8] [/PARAMETERS=(p1,p2,...)]\n"
+           "       [/AFTER=YYYY-MM-DDTHH:MM] [/DAILY] [/WEEKLY] [/EVERY=minutes]\n"
+           "       [/NAME=jobname] [/LOG_FILE=file|/NOLOG_FILE] [/PRIORITY=n] [/HOLD]\n"
+           "       [/CONFIRM] [/DRYRUN]\n"
+           "  Without a schedule qualifier, launches procedure immediately as a detached batch job\n"
+           "  (setting $ENTRY and recording to %LOCALAPPDATA%\\WCL\\jobs.dat), capturing stdout/stderr\n"
+           "  to <procedure>.LOG unless /NOLOG_FILE or /LOG_FILE is specified.\n"
+           "  With /AFTER (or /AT), /DAILY, /WEEKLY, or /EVERY=minutes, creates a Windows Task\n"
+           "  Scheduler task for the current user.\n"
+           "  Use SHOW QUEUE / SYNCHRONIZE '$ENTRY' / CANCEL to monitor or manage batch jobs.";
 }
 
 static const ICommandVTable SubmitCmd_VTable = {

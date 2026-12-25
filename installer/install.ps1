@@ -53,9 +53,16 @@ $targetBin  = Join-Path $targetRoot "bin"
 $targetDocs = Join-Path $targetRoot "docs"
 
 # 2. Verify installer payload files
+$repoRoot    = Split-Path -Parent $installerDir
 $sourceExe   = Join-Path $installerDir "wcl.exe"
+if (-not (Test-Path -LiteralPath $sourceExe)) {
+    $fallbackExe = Join-Path $repoRoot "build\wcl.exe"
+    if (Test-Path -LiteralPath $fallbackExe) { $sourceExe = $fallbackExe }
+}
 $sourceGuide = Join-Path $installerDir "USER_GUIDE.md"
+if (-not (Test-Path -LiteralPath $sourceGuide)) { $sourceGuide = Join-Path $repoRoot "USER_GUIDE.md" }
 $sourceRef   = Join-Path $installerDir "command-reference.md"
+if (-not (Test-Path -LiteralPath $sourceRef)) { $sourceRef = Join-Path $repoRoot "command-reference.md" }
 
 if (-not (Test-Path -LiteralPath $sourceExe)) {
     Write-Error "wcl.exe not found in installer directory: $installerDir"
@@ -103,6 +110,13 @@ if (($env:Path -split ";") -notcontains $targetBin) {
     $env:Path = "$env:Path;$targetBin"
 }
 
+# Register .wcl script file association (non-fatal if restricted)
+try {
+    $wclExePath = Join-Path $targetBin "wcl.exe"
+    cmd /c "assoc .wcl=WCLScript" 2>$null | Out-Null
+    cmd /c "ftype WCLScript=`"$wclExePath`" `"@%1`" %*" 2>$null | Out-Null
+} catch {}
+
 # 6. Install Windows Terminal Profile
 Write-Host "[4/4] Installing Windows Terminal Profile..." -ForegroundColor Yellow
 
@@ -112,7 +126,7 @@ $terminalFragmentJson = @'
   "profiles": [
     {
       "guid": "{58b75f80-7b24-4f51-b844-325bce8c1301}",
-      "name": "WCL (OpenVMS DCL)",
+      "name": "WCL (Windows Command Language Shell)",
       "commandline": "\"C:\\Program Files\\wcl\\bin\\wcl.exe\"",
       "startingDirectory": "%USERPROFILE%",
       "hidden": false

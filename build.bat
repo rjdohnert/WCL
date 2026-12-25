@@ -35,27 +35,13 @@ if /i "%~1"=="/debug" (
     set "BUILD_FLAGS=-fcolor-diagnostics -fansi-escape-codes -std=c17 -g -O0"
 )
 
-"%CLANG%" %BUILD_FLAGS% ^
-    "%ROOT%src\core\preamble.c" ^
-    "%ROOT%src\core\symbols_lexicals.c" ^
-    "%ROOT%src\core\context_files.c" ^
-    "%ROOT%src\commands\directory.c" ^
-    "%ROOT%src\commands\show.c" ^
-    "%ROOT%src\commands\file_operations.c" ^
-    "%ROOT%src\commands\process.c" ^
-    "%ROOT%src\platform\windows\scheduler.c" ^
-    "%ROOT%src\commands\file_channels.c" ^
-    "%ROOT%src\core\registry.c" ^
-    "%ROOT%src\platform\windows\volume_operations.c" ^
-    "%ROOT%src\commands\help.c" ^
-    "%ROOT%src\core\parser_conditions.c" ^
-    "%ROOT%src\scripting\procedure.c" ^
-    "%ROOT%src\core\execution.c" ^
-    "%ROOT%src\commands\dcl_extended.c" ^
-    "%ROOT%src\editor\iris.c" ^
-    "%ROOT%src\core\history.c" ^
-    "%ROOT%src\app\main.c" ^
-    -o "%ROOT%build\wcl.exe"
+setlocal enabledelayedexpansion
+set "SRC_LIST="
+for /f "usebackq tokens=*" %%F in ("%ROOT%build\sources.txt") do (
+    set "SRC_LIST=!SRC_LIST! "%ROOT%src\%%F""
+)
+"%CLANG%" %BUILD_FLAGS% %SRC_LIST% -o "%ROOT%build\wcl.exe"
+endlocal & if errorlevel 1 exit /b %errorlevel%
 if errorlevel 1 exit /b %errorlevel%
 echo Built "%ROOT%build\wcl.exe"
 exit /b 0

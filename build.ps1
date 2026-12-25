@@ -7,27 +7,10 @@ param(
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $sourceRoot = Join-Path $root "src"
-$sources = @(
-    "core\preamble.c",
-    "core\symbols_lexicals.c",
-    "core\context_files.c",
-    "commands\directory.c",
-    "commands\show.c",
-    "commands\file_operations.c",
-    "commands\process.c",
-    "platform\windows\scheduler.c",
-    "commands\file_channels.c",
-    "core\registry.c",
-    "platform\windows\volume_operations.c",
-    "commands\help.c",
-    "core\parser_conditions.c",
-    "scripting\procedure.c",
-    "core\execution.c",
-    "commands\dcl_extended.c",
-    "editor\iris.c",
-    "core\history.c",
-    "app\main.c"
-) | ForEach-Object { Join-Path $sourceRoot $_ }
+$sourcesFile = Join-Path $root "build\sources.txt"
+$sources = Get-Content -LiteralPath $sourcesFile |
+    Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") } |
+    ForEach-Object { Join-Path $sourceRoot $_.Trim() }
 $outputDirectory = Join-Path $root "build"
 $output = Join-Path $outputDirectory "wcl.exe"
 

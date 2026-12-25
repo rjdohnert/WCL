@@ -1,6 +1,6 @@
 # Windows Command Language (WCL) — Comprehensive User Guide
 
-> **Version:** 9.2-2026  
+> **Version:** 9.5-2026  
 > **Copyright:** © 2026 PC/OpenSystems LLC. All Rights Reserved.  
 > **Target Subsystem:** Win32 Console Application / Windows 10 & 11, Windows Server  
 
@@ -19,7 +19,8 @@
 10. [IRIS Full-Screen Text Editor (EVE/EDT Clone)](#10-iris-full-screen-text-editor-eveedt-clone)
 11. [Safety Features: `/CONFIRM` and `/DRYRUN`](#11-safety-features-confirm-and-dryrun)
 12. [System Administration & Environment Controls](#12-system-administration--environment-controls)
-13. [Troubleshooting & FAQ](#13-troubleshooting--faq)
+13. [User Modules (Script Manifests & Native DLL Plugins)](#13-user-modules-script-manifests--native-dll-plugins)
+14. [Troubleshooting & FAQ](#14-troubleshooting--faq)
 
 ---
 
@@ -65,7 +66,7 @@ Run `wcl.exe` from your terminal or pin it to Windows Terminal:
 You will be greeted with the WCL banner and prompt:
 ```
   Windows Command Language Shell
-  WCL Version: 9.2-2026
+  WCL Version: 9.5-2026
   Copyright (C) PC/OpenSystems LLC.  All rights reserved.
   Type "HELP" for command descriptions or "LOGOUT" to return to Windows.
 
@@ -256,15 +257,48 @@ $ WRITE SYS$OUTPUT "CPU Time: " + F$GETJPI("", "CPU_TIME")
 | `F$SEARCH(filespec)` | Find matching files matching wildcard | `F$SEARCH("*.c")` |
 | `F$PARSE(filespec, field)` | Extract path component (`DEVICE`, `DIRECTORY`, `NAME`, `TYPE`) | `F$PARSE("C:\dir\file.txt", "NAME")` |
 | `F$REGISTRY(key, value [, default])` | Read Windows Registry value (`HKLM`, `HKCU`, `HKCR`, `HKU`, `HKCC`) | `F$REGISTRY("HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName")` |
+| `F$TYPE(symbol)` | Symbol data type (`"INTEGER"`, `"STRING"`, or `""` if undefined) | `F$TYPE("COUNT")` |
+| `F$CVTIME([time[, fmt[, field]]])` | Convert/format timestamps (`ABSOLUTE`, `COMPARISON`; `YEAR`, `MONTH`, `DAY`, `DATE`, `TIME`, `WEEKDAY`, etc.) | `F$CVTIME("TODAY", "COMPARISON", "DATE")` |
+| `F$USER()` | Current Windows `DOMAIN\User` identity | `F$USER()` |
+| `F$PROCESS()` | Current process image name | `F$PROCESS()` |
+| `F$DIRECTORY()` | Current working directory | `F$DIRECTORY()` |
+| `F$MODE()` | Execution mode (`"INTERACTIVE"` or `"BATCH"`) | `F$MODE()` |
+| `F$MESSAGE(status)` | Translate Win32/status code into message text | `F$MESSAGE(0)` |
+| `F$FAO(control [, arg1, ...])` | Formatted ASCII output (`!AS`, `!UL`, `!SL`, `!XL`, `!ZL`, `!AD`, `!%T`, `!%D`, `!/`, `!_`, `!!`) | `F$FAO("VAL=!AS NUM=!4ZL", "OK", 7)` |
+| `F$CVUI(bit, count, string)` | Extract unsigned integer bit-field from string bytes | `F$CVUI(0, 8, "A") -> 65` |
+| `F$CVSI(bit, count, string)` | Extract signed integer bit-field from string bytes | `F$CVSI(0, 8, "A") -> 65` |
+| `F$UNIQUE()` | Generate a unique GUID string | `F$UNIQUE()` |
+| `F$GETQUI(item [, entry-id])` | Query print/job/task queue status (`DEFAULT_PRINTER`, `PRINTER_COUNT`, `JOB_COUNT`, `TASK_COUNT`, `JOB_STATUS`) | `F$GETQUI("JOB_COUNT")` |
+| `F$JSON(json, path)` | Query a JSON string using dot-separated path notation | `F$JSON(J, "user.name")` |
+| `F$MATCH_WILD(string, pattern)` | Match a string against a DCL wildcard pattern (`*`, `%`) | `F$MATCH_WILD("app.wcl", "*.wcl")` |
+| `F$EXISTS(filespec)` | Return `1` if the file or directory exists, `0` otherwise | `F$EXISTS("C:\Windows")` |
+| `F$DEVICE(filespec)` | Extract the normalized device or UNC share root from a path | `F$DEVICE("SRV::SHARE:[DIR]F.TXT")` |
+| `F$PID()` | Return the current WCL process ID (decimal) | `F$PID()` |
+| `F$DELTA_TIME(start, end)` | Compute elapsed time difference between two VMS timestamps | `F$DELTA_TIME(T0, F$TIME())` |
+| `F$CLIPBOARD()` | Read current plain-text contents of the Windows clipboard | `F$CLIPBOARD()` |
 
 ---
 
 ## 8. DCL Scripting Guide (Command Procedures)
 
-WCL provides a complete OpenVMS DCL script execution engine. Command procedures are stored in `.COM` files and executed via the `@` prefix operator:
+WCL provides a complete OpenVMS DCL script execution engine while seamlessly supporting native Windows scripts.
+
+### Supported Script Extensions
+
+| Extension | Type | How to Run | Notes |
+| :--- | :--- | :--- | :--- |
+| `.wcl` | Native WCL procedure | `script.wcl [args]` or `@script.wcl [args]` | Recommended for new scripts; avoids legacy `.COM` collisions in `PATHEXT`, Explorer, and AV scanners. Highlighted in `IRIS`, resolved by `WHICH`, supported in `.wclmod` manifests and `SUBMIT`. |
+| `.com` | Classic DCL procedure | `@script.com [args]` | Full OpenVMS DCL compatibility (`$`, `P1`–`P8`, `SUBROUTINE`, `ON`, `F$*`, `SUBMIT`). |
+| `.bat` / `.cmd` | Windows batch script | `script.bat [args]` or `SOURCE script.bat [args]` | Executed via `cmd.exe /c` with `/switch` passthrough, metacharacter escaping (`&`, `|`, `^`, `%`), Ctrl-C forwarding, and exact `ERRORLEVEL` in `$STATUS`. Use `SOURCE` to import environment changes into WCL. |
+| `.ps1` | PowerShell script | `script.ps1 [args]` | Invoked directly via `powershell.exe -File` with `$STATUS` mapped to the exit code. |
+
 ```dcl
-$ @my_script.com
-$ @build.com RELEASE "Win64"
+$ examples\hello.wcl Alice            ! Direct execution (.wcl requires no @)
+$ @examples\hello.wcl Alice           ! Classic @ invocation works too
+$ @my_script.com RELEASE "Win64"      ! Legacy .COM DCL procedure
+$ build.bat release                   ! Windows .BAT script with ERRORLEVEL -> $STATUS
+$ SOURCE vcvarsall.bat x64 /LOG       ! Run .BAT and import environment variables
+$ deploy.ps1 -Env Staging             ! PowerShell script
 ```
 
 ---
@@ -372,6 +406,34 @@ $ PRINT_TIMESTAMP:
 $   CURRENT_TIME = F$TIME()
 $   WRITE SYS$OUTPUT ">>> Current Time: " + CURRENT_TIME
 $   RETURN
+```
+
+#### Named Subroutines (`SUBROUTINE`, `ENDSUBROUTINE`, and `CALL`)
+Unlike `GOSUB`/`RETURN` (which share `P1`–`P8`), `CALL` invokes a named `SUBROUTINE` with its own scoped `P1`–`P8` arguments that are restored on `ENDSUBROUTINE`:
+```dcl
+$ P1 = "OUTER"
+$ CALL GREET "WORLD" "42"
+$ WRITE SYS$OUTPUT "After: ''P1'"
+$ EXIT
+$
+$ GREET: SUBROUTINE
+$   WRITE SYS$OUTPUT "Subroutine: ''P1' / ''P2'"
+$ ENDSUBROUTINE
+```
+
+#### Inline Data Blocks (`DECK` and `EOD`)
+Embed multi-line literal data directly inside a `.COM` procedure. Pairs cleanly with `CREATE`, `COPY SYS$INPUT`, and `TYPE SYS$INPUT`, and supports custom terminators via `/DOLLARS=string`:
+```dcl
+$ TYPE SYS$INPUT
+$ DECK
+Line 1 of inline data
+Line 2 of inline data
+$ EOD
+$
+$ CREATE script.txt
+$ DECK /DOLLARS=EOF_MARK
+$ This line is literal data, not a command
+EOF_MARK
 ```
 
 #### Script Nesting
@@ -587,13 +649,124 @@ $ WRITE SYS$OUTPUT "%DEPLOY-E-ABORTED, Pipeline aborted due to error"
 $ EXIT $STATUS
 ```
 
+#### Example 4: Native `.wcl` Health Check with Scoped `ON ERROR` & `ENDSUBROUTINE [status]`
+```dcl
+$ ! ============================================================================
+$ ! health_check.wcl - Scoped subroutine error handling & status return codes
+$ ! Run directly:  health_check.wcl C:\Projects
+$ ! ============================================================================
+$ TARGET = P1
+$ IF TARGET .EQS. "" THEN TARGET = F$DIRECTORY()
+$ T0 = F$TIME()
+$
+$ ON ERROR THEN GOTO ABORTED
+$ CALL CHECK_TARGET 'TARGET'
+$ CHECK_RC = $STATUS
+$
+$ ELAPSED = F$DELTA_TIME(T0, F$TIME())
+$ WRITE SYS$OUTPUT "Host: " + F$GETSYI("NODENAME") + " | PID: " + F$STRING(F$PID())
+$ WRITE SYS$OUTPUT "Check status: " + F$STRING(CHECK_RC) + " | Elapsed: " + ELAPSED
+$ EXIT CHECK_RC
+$
+$ CHECK_TARGET: SUBROUTINE
+$     ! Handler is scoped to this subroutine and restored on return
+$     ON ERROR THEN ENDSUBROUTINE 2
+$     IF F$EXISTS(P1) .EQ. 0 THEN
+$         WRITE SYS$OUTPUT "%CHK-W-MISSING, Path not found: " + P1
+$         ENDSUBROUTINE 1
+$     ENDIF
+$     WRITE SYS$OUTPUT "%CHK-S-OK, Verified " + P1
+$     WRITE SYS$OUTPUT "WSL path: " + F$PARSE(P1, "WSL")
+$     ENDSUBROUTINE 0
+$ ENDSUBROUTINE
+$
+$ ABORTED:
+$ WRITE SYS$OUTPUT "%CHK-E-FATAL, Aborted with status " + F$STRING($STATUS)
+$ EXIT $STATUS
+```
+
+#### Example 5: Using New Lexicals (`F$MATCH_WILD`, `F$JSON`, `F$CLIPBOARD`) in `.wcl`
+```dcl
+$ ! inspect_config.wcl - Wildcard matching, JSON querying, and clipboard output
+$ SCRIPT_NAME = P1
+$ IF SCRIPT_NAME .EQS. "" THEN SCRIPT_NAME = "deploy.wcl"
+$
+$ IF F$MATCH_WILD(SCRIPT_NAME, "*.wcl") THEN
+$     WRITE SYS$OUTPUT "Detected native WCL script: " + SCRIPT_NAME
+$ ENDIF
+$
+$ CFG = "{""service"":{""name"":""api"",""port"":8080,""tls"":true}}"
+$ SVC_NAME = F$JSON(CFG, "service.name")
+$ SVC_PORT = F$JSON(CFG, "service.port")
+$ WRITE SYS$OUTPUT "Service: " + SVC_NAME + " listening on port " + SVC_PORT
+$
+$ CLIP = F$CLIPBOARD()
+$ IF CLIP .NES. "" THEN WRITE SYS$OUTPUT "Clipboard preview: " + F$EXTRACT(0, 40, CLIP)
+$ EXIT 0
+```
+
+#### Example 6: Windows `.BAT` Interop (`SOURCE`) & Scheduled `SUBMIT`
+```dcl
+$ ! Import MSVC build environment variables from a .bat script into WCL
+$ SOURCE "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 /LOG
+$ IF $STATUS .NE. 0 THEN EXIT $STATUS
+$
+$ ! Run a recurring DCL procedure via Windows Task Scheduler
+$ SUBMIT nightly_backup.wcl /DAILY /AT=02:00 /PARAMETERS=(full,prod) /LOG_FILE=backup.log
+$
+$ ! Or schedule every 30 minutes / weekly
+$ SUBMIT health_check.wcl /EVERY=30 /LOG_FILE=health.log
+$ SUBMIT weekly_report.com /WEEKLY /LOG_FILE=report.log
+$
+$ ! Submit immediately (persisted in %LOCALAPPDATA%\WCL\jobs.dat) and wait
+$ SUBMIT build_job.wcl /NAME=CI_BUILD /LOG_FILE=ci.log
+$ SHOW QUEUE
+$ SYNCHRONIZE '$ENTRY'
+$ ! CANCEL '$ENTRY'   ! Remove a queued/running job if needed
+```
+
 ---
 
 ## 9. Pipelines & I/O Redirection (`PIPE`)
 
 WCL implements native pipeline chaining with the `PIPE` command.
 
-### Pipeline Syntax
+### Pipeline & Redirection Syntax
+WCL supports both Unix/Windows shell redirection and authentic DCL logical-name redirection on built-ins **and** external Windows executables:
+- **Standard redirection:** `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`
+- **One-shot DCL redirection:** `DEFINE/USER SYS$OUTPUT file`, `DEFINE/USER SYS$ERROR file`, `DEFINE/USER SYS$INPUT file` (applies to the next command only, then resets automatically)
+- **Pipelines:** `|` (pipe), `;` (sequence), `&&` (conditional AND), `||` (conditional OR)
+- **Error stream separation:** Warnings (`W`), errors (`E`), and fatal (`F`) status messages write to `stderr` (`SYS$ERROR`)
+
+```dcl
+$ SHOW SYSTEM > procs.txt
+$ WRITE SYS$OUTPUT "Count: " + "42" >> log.txt
+$ DIR /NONEXISTENT 2> errors.txt
+$ DEFINE/USER SYS$OUTPUT out.txt
+$ SHOW TIME
+```
+
+### `WRITE` String Concatenation & `READ` Loop Handlers
+```dcl
+$ COUNT = 7
+$ WRITE SYS$OUTPUT "Items processed: " + COUNT
+$
+$ OPEN/READ IN data.txt
+$ LOOP:
+$   READ/END_OF_FILE=DONE/ERROR=DONE IN REC
+$   WRITE SYS$OUTPUT "Line: " + REC
+$   GOTO LOOP
+$ DONE:
+$ CLOSE IN
+```
+
+### Extended `ON` Condition Handlers
+In addition to `ON ERROR`, procedures support `ON WARNING`, `ON SEVERE_ERROR`, and `ON CONTROL_Y`:
+```dcl
+$ ON WARNING THEN WRITE SYS$OUTPUT "Warning encountered"
+$ ON SEVERE_ERROR GOTO CLEANUP
+$ ON CONTROL_Y GOTO ABORTED
+```
 ```dcl
 $ PIPE command-1 | command-2 [ | command-3 ... ]
 ```
@@ -771,6 +944,52 @@ Manage the Windows Registry using authentic OpenVMS DCL verbs and safety qualifi
   $ REGISTRY DELETE HKLM\SOFTWARE\TestingKey /TREE /DRYRUN
   ```
 
+### Real-Time Performance Monitor (`MONITOR`)
+WCL includes an authentic OpenVMS `MONITOR` utility providing dynamic, real-time performance instrumentation mapped to native Win32 performance counters, memory subsystems, disk telemetry, and scheduler states:
+* **System Overview Dashboard (Default):**
+  ```dcl
+  $ MONITOR
+  $ MONITOR SYSTEM /INTERVAL=2
+  ```
+  Renders live horizontal bar graphs for CPU Busy, Page Fault Rate (with embedded `|` hard fault markers), Direct and Buffered I/O rates, physical memory availability, system cache, scheduler state counts, and top active process consumers.
+* **Multiprocessor Utilization (`MONITOR CPU`):**
+  ```dcl
+  $ MONITOR CPU /INTERVAL=1 /COUNT=10
+  ```
+  Monitors per-core logical processor utilization, user/kernel mode execution, and interrupt rates across all host cores.
+* **Active Process Consumers (`MONITOR PROCESSES`):**
+  ```dcl
+  $ MONITOR PROCESSES /TOPCPU
+  $ MONITOR PROCESSES /TOPFAULT /INTERVAL=1
+  $ MONITOR PROCESSES /TOPDIO
+  $ MONITOR PROCESSES /TOPBIO
+  ```
+* **Disk Telemetry & Mounted Volumes (`MONITOR DISK`):**
+  ```dcl
+  $ MONITOR DISK
+  ```
+  Tracks volume labels, total capacity, free space, and device utilization percentages across all fixed and removable disks.
+* **Paging, Modes, States, and I/O Classes:**
+  ```dcl
+  $ MONITOR PAGE
+  $ MONITOR MODES
+  $ MONITOR STATES
+  $ MONITOR IO
+  $ MONITOR ALL
+  ```
+* **Statistical Reporting (`/ALL`, `/AVERAGE`, `/MINIMUM`, `/MAXIMUM`, `/SUMMARY`):**
+  ```dcl
+  $ MONITOR SYSTEM /ALL
+  $ MONITOR /INTERVAL=1 /COUNT=5 /SUMMARY
+  ```
+* **Performance Recording and Playback (`/RECORD` & `/PLAYBACK`):**
+  ```dcl
+  $ MONITOR /RECORD=BENCHMARK.DAT /INTERVAL=1 /COUNT=10 /NODISPLAY
+  $ MONITOR /PLAYBACK=BENCHMARK.DAT /INTERVAL=1
+  ```
+* **Interactive Navigation Keys:**
+  While monitoring in an active terminal, press `S` (System), `C` (CPU), `P` (Processes), `D` (Disk), `M` (Memory), `O` (Modes), `T` (States), `I` (IO), `A` (All), `Space` (Refresh), or `Q`/`ESC`/`Ctrl+C` to quit.
+
 ### Background Job Engine (`SPAWN/NOWAIT` & `SYNCHRONIZE`)
 Launch detached, asynchronous tasks and monitor execution through WCL's integrated batch queue:
 * **Spawn Detached Job:**
@@ -801,12 +1020,246 @@ DCL file channels support direct TCP network communication:
   $ CLOSE HTTP_CHAN
   ```
 
-### License Management Facility (`SHOW LICENSE`)
-Displays the OpenVMS License Management Facility (LMF) active license table, showing Windows OS edition, WCL enterprise runtime licenses, Product Authorization Key (PAK) metadata, and processor core quotas:
+### License Management Facility (`SHOW LICENSE` & `LICENSE`)
+Displays the active license table and live Windows OS activation status queried from `SoftwareLicensingProduct` via CIM (including licensing channel, masked partial product key, expiry/grace status, OS edition, and processor count):
 ```dcl
 $ SHOW LICENSE
 $ SHOW LICENSE /FULL
+$ LICENSE STATUS /FULL
+$ LICENSE /BRIEF
 ```
+
+### Status Lookup & Companion Utilities (`MESSAGE`, `MERGE`, `CANCEL`, `ATTACH`, `REQUEST`, `DEALLOCATE`)
+```dcl
+$ MESSAGE 0
+$ MESSAGE 0x5
+$ MERGE part1.txt part2.txt combined.txt /NODUPLICATES /LOG
+$ CANCEL 1 /DRYRUN
+$ ATTACH 1
+$ REQUEST "Backup tape ready" /TO=OPS /BELL
+$ DEALLOCATE E: /DRYRUN
+```
+
+### Additional `SET` Controls (`SECURITY`, `NETWORK`, `QUEUE`, `ENTRY`, `SYMBOL`, `KEY`)
+```dcl
+$ SET SECURITY report.txt /ACL="Users:RX" /CONFIRM
+$ SET NETWORK "Ethernet" DISABLE /DRYRUN
+$ SET QUEUE WCL_Task DISABLE /DRYRUN
+$ SET ENTRY 1 /PRIORITY=10
+$ SET SYMBOL MY_FLAG TRUE
+$ SET KEY F5 "SHOW SYSTEM"
+```
+
+### Developer Tools (LLVM/Clang & VS Build Tools)
+WCL maps classic DCL/DECset build commands directly to locally installed **LLVM/Clang** (`C:\Program Files\LLVM\bin`), **VS Build Tools** (`nmake.exe`, `cl.exe`, `link.exe`, `lib.exe`, `dumpbin.exe`), and **Git**. All commands support `/DRYRUN` to preview the underlying invocation:
+```dcl
+$ CC main.c /OBJECT=main.obj /OPTIMIZE /DEBUG /STANDARD=c17
+$ CXX app.cpp /OBJECT=app.obj /MSVC /WARNINGS
+$ LINK main.obj /EXECUTABLE=app.exe /DEBUG /SUBSYSTEM=CONSOLE
+$ LIBRARY /CREATE mylib.lib mod1.obj mod2.obj
+$ DEBUG app.exe
+$ MMS /DESCRIPTION=Makefile /DRYRUN
+$ ANALYZE main.obj /OBJECT
+$ ANALYZE app.pdb /PDB
+$ FORMAT main.c /INPLACE /STYLE=LLVM
+$ TIDY main.c /CHECKS="bugprone-*"
+$ CMS STATUS
+```
+Type `HELP DEVTOOLS` inside WCL for the full list of developer commands (`CC`, `CXX`, `FORTRAN`, `MACRO`, `LINK`, `LIBRARY`, `DEBUG`, `MMS`, `RESOURCE`, `FORMAT`, `TIDY`, `CMS`).
+
+### Cloud & Containers (`CONTAINER`, `KUBE`, `AZURE`, `AWS`)
+WCL wraps Docker/Podman, Kubernetes (`kubectl`/`helm`), Azure (`az`), and AWS (`aws`) with DCL-style verbs, `/DRYRUN` previews, fail-closed `/CONFIRM` prompts, and optional `/WSL` fallback when tools live inside WSL:
+```dcl
+$ CONTAINER LIST /ALL /DRYRUN
+$ CONTAINER RUN nginx /NAME=web /PORT=8080:80 /DETACH /DRYRUN
+$ KUBE GET pods /NAMESPACE=prod /OUTPUT=wide /DRYRUN
+$ KUBE SCALE deployment/api /REPLICAS=3 /NAMESPACE=prod /DRYRUN
+$ AZURE VM LIST /GROUP=my-rg /DRYRUN
+$ AWS S3 LIST s3://my-bucket/ /REGION=us-east-1 /DRYRUN
+$ COPY backup.zip s3://my-bucket/backups/ /DRYRUN
+$ COPY report.pdf az://reports/2026/report.pdf /DRYRUN
+$ SHOW CONTAINER
+$ SHOW KUBE
+$ SHOW AZURE
+$ SHOW AWS
+$ WRITE SYS$OUTPUT "Engine: " + F$CLOUD("CONTAINER_ENGINE")
+```
+Type `HELP CLOUD` inside WCL for the full cloud & container reference.
+
+### HTTP Transfers (`CURL` & `WGET`)
+Built-in DCL wrappers over Windows' native `curl.exe` (quote URLs containing `//`):
+```dcl
+$ CURL "https://api.example.com/items" /METHOD=POST /HEADER="Content-Type: application/json" /DATA="{}" /SILENT
+$ CURL "https://example.com" /HEAD /FOLLOW
+$ WGET "https://example.com/dist/app.zip" /OUTPUT=app.zip /RESUME /SILENT
+```
+
+### Native `.WCL` Scripts (Alongside `.COM`, `.BAT`, `.CMD`, and `.PS1`)
+WCL supports **`.wcl`** as its own dedicated script extension—avoiding collisions with legacy MS-DOS/Windows `.COM` executables in `PATHEXT`, File Explorer, and antivirus scanners—while keeping `.com`, `.bat`, `.cmd`, and `.ps1` fully supported.
+
+* **Run directly (no `@` required) or with `@`:**
+  ```dcl
+  $ examples\hello.wcl Alice
+  $ @examples\hello.wcl Alice
+  $ SUBMIT examples\hello.wcl /PARAMETERS=(Alice) /LOG_FILE=hello.log
+  ```
+* **Example `.wcl` script (`examples/hello.wcl`):**
+  ```dcl
+  $! hello.wcl - Native WCL script
+  $ NAME = P1
+  $ IF NAME .EQS. "" THEN NAME = F$USER()
+  $ WRITE SYS$OUTPUT "Hello from WCL 9.5-2026, " + NAME + "!"
+  $ WRITE SYS$OUTPUT "Current dir: " + F$DIRECTORY()
+  $ WRITE SYS$OUTPUT "WSL path:    " + F$PARSE(F$DIRECTORY(), "WSL")
+  $ EXIT 0
+  ```
+* **Example `.wcl` health-check script with `SUBROUTINE` + scoped `ON ERROR`:**
+  ```dcl
+  $ ON ERROR THEN GOTO FAILED
+  $ CALL CHECK_HOST
+  $ EXIT 0
+  $ FAILED:
+  $ WRITE SYS$OUTPUT "Health check failed with status: " + F$STRING($STATUS)
+  $ EXIT 1
+  $ CHECK_HOST: SUBROUTINE
+  $   ON ERROR THEN ENDSUBROUTINE 2
+  $   WRITE SYS$OUTPUT "Checking " + F$GETSYI("NODENAME") + "..."
+  $   IF F$EXISTS("C:\Windows") THEN WRITE SYS$OUTPUT "Windows root OK"
+  $   ENDSUBROUTINE 0
+  $ ENDSUBROUTINE
+  ```
+* **Also supported everywhere:** `.wclmod` script module manifests accept `.wcl` targets alongside `.com`, `IRIS` syntax-highlights `.wcl` comments (`!` / `$ !`), and `WHICH` resolves `.wcl` scripts on `PATH`.
+
+### Batch Scripting (`SUBMIT`, `SOURCE`, & Windows `.BAT`/`.CMD`/`.PS1`)
+* **Immediate DCL batch jobs:** Omit schedule qualifiers to launch a `.COM` procedure detached in the background with automatic `<procedure>.LOG` capture, `$ENTRY` set for `SYNCHRONIZE`, and persistence to `%LOCALAPPDATA%\WCL\jobs.dat`:
+  ```dcl
+  $ SUBMIT backup.com /PARAMETERS=(full,prod) /NAME=NIGHTLY /LOG_FILE=backup.log
+  $ SHOW QUEUE
+  $ SYNCHRONIZE '$ENTRY'
+  $ CANCEL '$ENTRY'
+  ```
+* **Scheduled & recurring DCL batch jobs:** Pass `/AFTER=YYYY-MM-DDTHH:MM` (or `/AT=`), `/DAILY`, `/WEEKLY`, or `/EVERY=minutes` to create a Windows Task Scheduler job (supports `/PARAMETERS=(...)` and `/LOG_FILE=`).
+* **Subroutine scoping & return codes:** `ON ERROR`, `ON WARNING`, `ON SEVERE_ERROR`, and `ON CONTROL_Y` handlers are scoped across `SUBROUTINE`/`CALL`, and `ENDSUBROUTINE <code>` sets `$STATUS`.
+* **Environment import (`SOURCE`):** Run a `.BAT`/`.CMD` toolchain script (e.g., `vcvarsall.bat x64`) and import added/changed/removed environment variables directly into WCL while preserving its exact exit code in `$STATUS`:
+  ```dcl
+  $ SOURCE "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 /LOG
+  ```
+* **Native Windows scripts:** `.BAT`, `.CMD`, and `.PS1` files (and `PATHEXT` entries) run directly from WCL with unquoted `/switch` passthrough, exact `ERRORLEVEL` in `$STATUS`, safe metacharacter escaping (`&`, `|`, `^`, `%`) in unquoted arguments, Ctrl-C forwarding to the child process, and full support for `>`, `>>`, `2>`, `DEFINE/USER`, and streaming `PIPE` (including 2-stage mixed built-in ↔ external `CreatePipe` streaming).
+
+### Disk Space (`SHOW DEVICES`, `SHOW DISKS`, `SHOW STORAGE`)
+Check free and total disk capacity across all volumes:
+```dcl
+$ SHOW DEVICES
+$ SHOW DEVICES /FULL
+$ SHOW DEVICES C: /FULL
+$ SHOW DEVICES /SERVED
+$ SHOW DISKS          ! Alias for SHOW DEVICES
+$ SHOW STORAGE        ! Alias for SHOW DEVICES
+$ SHOW QUOTA
+```
+
+### Path Translation (VMS, Windows, UNC, UNIX & WSL)
+WCL transparently translates classic VMS directory specs, DECnet UNC paths, and UNIX/WSL paths across file commands and `F$PARSE`:
+* **VMS bracket paths:** `[.sub.deep]file.txt`, `[-]file.txt`, `[--]file.txt`, `[-.other]file.txt`, `[000000]`, `[dir.sub]file.txt`.
+* **VMS → UNC (DECnet syntax):** `SRV::SHARE:[DIR.SUB]FILE.TXT` → `\\SRV\SHARE\DIR\SUB\FILE.TXT`.
+* **VMS → UNIX / WSL via `F$PARSE`:**
+  ```dcl
+  $ WRITE SYS$OUTPUT F$PARSE("SRV::SHARE:[DIR.SUB]FILE.TXT", "DEVICE")   ! \\SRV\SHARE
+  $ WRITE SYS$OUTPUT F$PARSE("SRV::SHARE:[DIR.SUB]FILE.TXT", "UNIX")     ! //SRV/SHARE/DIR/SUB/FILE.TXT
+  $ WRITE SYS$OUTPUT F$PARSE("C:\Projects\app.c", "WSL")                 ! /mnt/c/Projects/app.c
+  ```
+* **Unquoted UNIX paths:** Paths containing a second `/` (with lowercase letters or `.`, like `/tmp/foo.txt` or `/mnt/c/work`) pass through directly as path arguments without colliding with DCL `/` qualifiers such as `/FULL/SIZE`.
+
+### Windows Subsystem for Linux (`WSL` & `SHOW WSL`)
+Manage WSL distributions, run Linux commands, and translate paths seamlessly both ways:
+```dcl
+$ WSL LIST
+$ SHOW WSL
+$ WSL RUN "uname -a" /DISTRO=Ubuntu
+$ WSL SHELL /DISTRO=Ubuntu /USER=dev
+$ WSL STOP Ubuntu /CONFIRM
+$ WSL SHUTDOWN /DRYRUN
+$ WRITE SYS$OUTPUT F$PARSE("C:\Projects\app.c", "WSL")           ! /mnt/c/Projects/app.c
+$ WRITE SYS$OUTPUT F$PARSE("/mnt/c/Projects/app.c", "WINDOWS")     ! C:\Projects\app.c
+$ WRITE SYS$OUTPUT F$PARSE("wsl://Ubuntu/home/dev/app.c", "DEVICE") ! \\wsl.localhost\Ubuntu
+```
+
+### Native Tracing & Filesystem Watch (`TRACE` & `WATCHFILE` / `SET WATCH FILE`)
+Zero-wrapper Win32 diagnostics built directly into `wcl.exe` (works out of the box on Windows 7 – 11 and Server Core):
+
+* **Live process I/O & CPU delta tracer (`TRACE <pid>`):**
+  Samples a running process at a configurable interval and prints per-interval deltas: `RdOps`, `WrOps`, `RdKB`, `WrKB`, `Faults`, `Handles`, and `CPUms`.
+  ```dcl
+  $ TRACE 4210 /INTERVAL=500 /COUNT=10
+  ```
+* **Native debug-event tracer (`TRACE /DEBUG`):**
+  Uses Win32 `WaitForDebugEvent` to launch an executable and stream `CREATE_PROCESS`, `CREATE_THREAD`, `LOAD_DLL` (with exact module paths), `EXCEPTION`, `OUTPUT_DEBUG_STRING`, and `EXIT_PROCESS` events.
+  ```dcl
+  $ TRACE /DEBUG "cmd.exe /c echo hello"
+  ```
+* **Real-time filesystem watcher (`WATCHFILE` / `SET WATCH FILE`):**
+  Uses Win32 `ReadDirectoryChangesW` (a modern nod to OpenVMS `SET WATCH FILE`) to monitor directory changes live. Qualifiers: `/SUBTREE`, `/COUNT=n`, `/DURATION=secs`, `/FILTER=pattern`.
+  ```dcl
+  $ WATCHFILE C:\Projects /SUBTREE /FILTER="*.log" /DURATION=10
+  $ WATCHFILE C:\Temp /COUNT=5
+  $ SET WATCH FILE C:\Projects
+  ```
+
+### Daily-Driver Utilities
+WCL includes built-in daily-driver commands so you rarely need external utilities on Windows or Server Core:
+
+| Command | Purpose & Qualifiers | Example |
+| :--- | :--- | :--- |
+| `CLEAR` / `CLS` | Clear the console screen | `CLEAR` |
+| `BENCH` | Time and benchmark any command or script | `BENCH "SHOW DEVICES"` |
+| `TREE` | Render a directory tree (`/DEPTH=n`, `/SIZE`) | `TREE src /DEPTH=2 /SIZE` |
+| `PORT` | List listening TCP/UDP ports for IPv4 & IPv6 (`/KILL`, `/CONFIRM`, `/DRYRUN`) | `PORT 8080` or `PORT 3000 /KILL /CONFIRM` |
+| `UUID` | Generate a new UUID/GUID | `UUID` |
+| `HASH` | Compute file digests (`/ALG=SHA256\|SHA1\|MD5`, `/VERIFY=expected`) | `HASH build\wcl.exe /ALG=SHA256` |
+| `WC` | Count lines, words, and bytes in files or piped input | `WC USER_GUIDE.md` |
+| `HEAD` | Print the first N lines of a file or pipe (`/LINES=n`) | `HEAD README.md /LINES=20` |
+| `TAIL` | Print or follow the last N lines (`/LINES=n`, `/FOLLOW`) | `TAIL app.log /LINES=30 /FOLLOW` |
+| `ENV` | Display environment variables (filterable by prefix/name) | `ENV PATH` |
+| `UPTIME` | Show system uptime and boot time | `UPTIME` |
+| `SLEEP` | Pause execution for N seconds | `SLEEP 2` |
+| `SERVICE` | Manage Windows services (`LIST\|STATUS\|START\|STOP\|RESTART`; `/CONFIRM`, `/DRYRUN`) | `SERVICE STATUS Spooler` |
+| `WHOAMI` | Show current user identity, SID, groups, and privileges (`/FULL`) | `WHOAMI /FULL` |
+| `TOUCH` | Create an empty file or update its modification timestamp | `TOUCH notes.txt` |
+| `ECHO` | Print text directly to standard output | `ECHO Hello from WCL` |
+| `CLIPBOARD` | Read/write the Windows clipboard (`GET\|SET`; `/LOG`) | `PIPE SHOW TIME \| CLIPBOARD SET` |
+| `WHICH` | Locate a WCL built-in, `.wcl`, or `PATH` executable | `WHICH SHOW` or `WHICH hello.wcl` |
+| `PUSHD` / `POPD` / `STACK` | Push, pop, and inspect the directory stack (`/CLEAR`) | `PUSHD C:\Projects` / `STACK` / `POPD` |
+| `TEE` | Write piped output to both screen and file (`/APPEND`) | `PIPE SHOW TIME \| TEE out.txt /APPEND` |
+| `WATCH` | Re-run a command repeatedly on an interval (`/INTERVAL=s`, `/COUNT=n`) | `WATCH "SHOW QUEUE" /INTERVAL=2` |
+| `PACKAGE` | Manage packages via `winget` (`/EXACT`, `/SOURCE=`, `/CONFIRM`, `/DRYRUN`, `/LOG`) | `PACKAGE SEARCH "Git.Git" /EXACT` |
+
+Additional `SHOW` and `SET` shortcuts are also available:
+```dcl
+$ SHOW ENVIRONMENT    ! Environment variables
+$ SHOW SERVICES       ! Windows services
+$ SHOW PORTS          ! Listening IPv4 & IPv6 ports
+$ SHOW MODULES        ! Loaded user modules
+$ SHOW UPTIME         ! System uptime
+$ SHOW VERSION        ! WCL version banner
+$ SHOW WSL            ! WSL distributions & status
+$ SHOW THREADS        ! Top processes by thread count (/TOP=n, /FULL, or <pid>)
+$ SHOW HANDLECOUNT    ! Top processes by open Win32 handle count (/TOP=n, /FULL, or <pid>)
+$ SHOW HANDLES        ! Alias for SHOW HANDLECOUNT
+$ SHOW SCHEDULE       ! Root Windows Task Scheduler tasks (/TOP=n, /FULL)
+$ SET ENVIRONMENT     ! Set/modify environment variables
+$ SET SCHEDULE "Task" DISABLE /DRYRUN  ! ENABLE|DISABLE|RUN|STOP|DELETE via native COM
+$ SET CONTROL         ! Enable/disable Ctrl-Y / Ctrl-T handling (SET NOCONTROL)
+```
+
+### PowerShell & JSON Interop (`PS` & `F$JSON`)
+Bridge WCL pipelines to PowerShell objects and parse structured JSON in `.COM` scripts without fragile column scraping:
+```dcl
+$ PS "Get-Service Spooler" /JSON
+$ J = "{""user"":{""name"":""Alice"",""ids"":[10,20,30]}}"
+$ WRITE SYS$OUTPUT F$JSON(J, "user.name")
+$ WRITE SYS$OUTPUT F$JSON(J, "user.ids.1")
+```
+Any URI containing `scheme://` (`http://`, `https://`, `ftp://`, `s3://`, `az://`, etc.) now works **unquoted** without colliding with DCL `/` qualifiers.
 
 ### Encryption & Decryption (`ENCRYPT` & `DECRYPT`)
 Securely encrypts and decrypts sensitive files using 256-bit AES or Windows Data Protection API (DPAPI):
@@ -834,7 +1287,57 @@ $ SET PASSWORD user01 /DOMAIN=CORP
 
 ---
 
-## 13. Troubleshooting & FAQ
+## 13. User Modules (Script Manifests & Native DLL Plugins)
+
+Extend WCL with custom verbs using zero-compiler `.wclmod` script manifests or native C/C++ DLL plugins.
+
+### Managing Modules (`MODULE`)
+```dcl
+$ MODULE LIST
+$ MODULE LOAD "mytools.wclmod" /LOG
+$ MODULE INFO MYTOOLS
+$ MODULE UNLOAD MYTOOLS /LOG
+```
+All mutating actions support `/DRYRUN` and `/LOG` (or `/NOLOG`).
+
+### Script Modules (`.wclmod`)
+Drop `.wclmod` manifest files into `%LOCALAPPDATA%\WCL\modules\` to auto-load at interactive startup:
+```ini
+name=MYTOOLS
+version=1.0
+description=Custom team commands
+verb=MYGREET|greet.com|Greets a user by name
+```
+Targets ending in `.com` run through WCL's procedure engine (with `P1`..`P8` bound automatically); `.bat`, `.cmd`, `.ps1`, and executables run via `LaunchExternalApplication`.
+
+### Native DLL Plugins (ABI v1)
+Include `src/include/wcl_module.h`, export `WclModule_Init` (and optional `WclModule_Shutdown`), and compile as a shared library:
+```powershell
+clang -shared -I src\include examples\hello_mod.c -o hello_mod.dll
+```
+Then load and run inside WCL:
+```dcl
+$ MODULE LOAD "hello_mod.dll"
+$ HELLO WCL
+$ MODULE INFO hello_mod
+$ MODULE UNLOAD hello_mod
+```
+
+Key `WclModuleApi` callbacks provided to `WclModule_Init`:
+
+| Callback | Purpose |
+| --- | --- |
+| `abi_version` | Must match `WCL_MODULE_ABI_VERSION` (`1`) |
+| `RegisterCommand(reg, &def)` | Registers a custom verb with optional `WclModuleQualifierSpec` array |
+| `PrintStatus(ctx, sev, id, text)` | Emits standard `%WCL-<sev>-<id>, <text>` messages |
+| `GetSymbol` / `SetSymbol` | Reads and writes WCL process symbols |
+| `HasQualifier` / `GetQualifierValue` | Queries parsed qualifiers inside your verb handler |
+
+See `examples/hello_mod.c` for a complete working plugin.
+
+---
+
+## 14. Troubleshooting & FAQ
 
 ### Q: Why do my commands say `%WCL-E-IVVERB`?
 **A:** The verb was not recognized as a WCL built-in or executable in your Windows `PATH`. Type `HELP` to list all built-ins, or check your `wcl.ini` alias definitions.

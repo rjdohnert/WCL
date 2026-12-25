@@ -1,4 +1,5 @@
 #define _CRT_SECURE_NO_WARNINGS
+#include <stdint.h>
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include "../include/wcl_internal.h"
 #include "dcl_extended.h"
@@ -7,6 +8,9 @@
 #include <wincrypt.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include "devtools.h"
+#include "http_tools.h"
+#include "interop.h"
 
 /* ----------------------------------------------------------------------------
  * 1. PURGE Command
@@ -167,6 +171,7 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
     }
 
     bool ignore_case = quals->HasQualifier(quals, "IGNORE");
+    bool unified = quals->HasQualifier(quals, "UNIFIED");
     const char *ign_val = GetQualifierValueByPrefix(quals, "IGNORE");
     if (ign_val && _stricmp(ign_val, "CASE") == 0) ignore_case = true;
 
@@ -174,7 +179,11 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
     int line_num = 0;
     int diff_sections = 0;
 
-    printf("\n************\nFile 1: %s\n******\nFile 2: %s\n************\n\n", argv[1], argv[2]);
+    if (unified) {
+        printf("--- %s\n+++ %s\n", argv[1], argv[2]);
+    } else {
+        printf("\n************\nFile 1: %s\n******\nFile 2: %s\n************\n\n", argv[1], argv[2]);
+    }
 
     while (1) {
         char *r1 = fgets(line1, sizeof(line1), f1);
@@ -184,11 +193,23 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
 
         if (!r1 || !r2 || (ignore_case ? _stricmp(line1, line2) : strcmp(line1, line2)) != 0) {
             diff_sections++;
-            printf("************\nFile 1: %s (line %d):\n", argv[1], line_num);
-            if (r1) printf("  %s", line1); else printf("  <end-of-file>\n");
-            printf("******\nFile 2: %s (line %d):\n", argv[2], line_num);
-            if (r2) printf("  %s", line2); else printf("  <end-of-file>\n");
-            printf("************\n");
+            if (unified) {
+                printf("@@ -%d,%d +%d,%d @@\n", line_num, r1 ? 1 : 0, line_num, r2 ? 1 : 0);
+                if (r1) {
+                    size_t l = strlen(line1);
+                    printf("-%s%s", line1, (l > 0 && line1[l - 1] == '\n') ? "" : "\n");
+                }
+                if (r2) {
+                    size_t l = strlen(line2);
+                    printf("+%s%s", line2, (l > 0 && line2[l - 1] == '\n') ? "" : "\n");
+                }
+            } else {
+                printf("************\nFile 1: %s (line %d):\n", argv[1], line_num);
+                if (r1) printf("  %s", line1); else printf("  <end-of-file>\n");
+                printf("******\nFile 2: %s (line %d):\n", argv[2], line_num);
+                if (r2) printf("  %s", line2); else printf("  <end-of-file>\n");
+                printf("************\n");
+            }
             if (diff_sections >= 20) {
                 printf("%%DIFF-I-MAXDIFF, Maximum differences reached; comparison stopped\n");
                 break;
@@ -198,7 +219,7 @@ static int DifferenceCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc
 
     fclose(f1);
     fclose(f2);
-    printf("Number of difference sections found: %d\n\n", diff_sections);
+    if (!unified) printf("Number of difference sections found: %d\n\n", diff_sections);
     return diff_sections > 0 ? 1 : 0;
 }
 
@@ -207,8 +228,8 @@ static const char* DifferenceCmd_GetSummary(ICommand *self) { (void)self; return
 static const char* DifferenceCmd_GetHelp(ICommand *self) {
     (void)self;
     return "DIFFERENCE file1 file2\n"
-           "  Compares two files and displays differences in DCL format.\n"
-           "  Qualifiers: /IGNORE=CASE, /OUTPUT=filespec";
+           "  Compares two files and displays differences in DCL or unified diff format.\n"
+           "  Qualifiers: /UNIFIED, /IGNORE=CASE, /OUTPUT=filespec";
 }
 
 /* ----------------------------------------------------------------------------
@@ -818,7 +839,7 @@ static int AuthorizeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc,
         FreeSid(admin_group);
     }
 
-    printf("\nOpenVMS User Authorization Database (UAF) on %s\n\n", node);
+    printf("\nWCL User Authorization Database (UAF) on %s\n\n", node);
     printf("Username:  %-24s Owner:    Windows User Account\n", target_user);
     printf("Account:   %-24s UIC:      [100, 1]\n", is_admin ? "ADMINISTRATORS" : "USERS");
     printf("CLI:       WCL                       Default:  C:\\Users\\%s\n", target_user);
@@ -996,6 +1017,39 @@ static int AnalyzeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     bool is_disk = quals->HasQualifier(quals, "DISK") ||
         (strlen(argv[1]) <= 3 && isalpha((unsigned char)argv[1][0]) && argv[1][1] == ':');
 
+    /* /OBJECT analysis via llvm-readobj.exe / llvm-objdump.exe / dumpbin.exe */
+    if (quals->HasQualifier(quals, "OBJECT")) {
+        char tool[MAX_PATH];
+        bool msvc = quals->HasQualifier(quals, "MSVC");
+        if (DevTools_FindTool(msvc ? "dumpbin.exe" : "llvm-readobj.exe", msvc, tool, sizeof(tool))) {
+            char cmd[WCL_MAX_INPUT]; cmd[0] = '\0';
+            DevTools_AppendQuoted(cmd, sizeof(cmd), tool);
+            if (strstr(tool, "dumpbin.exe")) {
+                AppendString(cmd, sizeof(cmd), " /headers /symbols");
+            } else {
+                AppendString(cmd, sizeof(cmd), " --file-headers --sections");
+            }
+            DevTools_AppendQuoted(cmd, sizeof(cmd), argv[1]);
+            return DevTools_RunOrDryRun(ctx, "ANALYZE/OBJECT", cmd, quals);
+        }
+        ctx->PrintStatus(ctx, 'E', "NOTOOL", "No object inspection tool (llvm-readobj.exe / dumpbin.exe) found");
+        return 1;
+    }
+
+    /* /PDB analysis via llvm-pdbutil.exe */
+    if (quals->HasQualifier(quals, "PDB")) {
+        char tool[MAX_PATH];
+        if (DevTools_FindTool("llvm-pdbutil.exe", false, tool, sizeof(tool))) {
+            char cmd[WCL_MAX_INPUT]; cmd[0] = '\0';
+            DevTools_AppendQuoted(cmd, sizeof(cmd), tool);
+            AppendString(cmd, sizeof(cmd), " dump -summary");
+            DevTools_AppendQuoted(cmd, sizeof(cmd), argv[1]);
+            return DevTools_RunOrDryRun(ctx, "ANALYZE/PDB", cmd, quals);
+        }
+        ctx->PrintStatus(ctx, 'E', "NOTOOL", "llvm-pdbutil.exe was not found in LLVM bin or PATH");
+        return 1;
+    }
+
     if (is_disk) {
         char root[8] = "C:\\";
         root[0] = argv[1][0];
@@ -1006,7 +1060,7 @@ static int AnalyzeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         DWORD spc = 0, bps = 0, free_clusters = 0, total_clusters = 0;
         GetDiskFreeSpaceA(root, &spc, &bps, &free_clusters, &total_clusters);
 
-        printf("\nOpenVMS Disk Structure Analysis for Device %s\n\n", root);
+        printf("\nWCL Disk Structure Analysis for Device %s\n\n", root);
         printf("  Volume Label:             %s\n", vname[0] ? vname : "(No Label)");
         printf("  File System:              %s\n", fs);
         printf("  Volume Serial Number:     %04lX-%04lX\n",
@@ -1051,7 +1105,7 @@ static int AnalyzeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     long img_size = ftell(f);
     fclose(f);
 
-    printf("\nOpenVMS Image Analysis for Target: %s\n\n", argv[1]);
+    printf("\nWCL Image Analysis for Target: %s\n\n", argv[1]);
     printf("Image Header Characteristics:\n");
     printf("  Target Architecture:      %s\n", arch_str);
     printf("  Number of Sections:       %u\n", (unsigned)file_hdr.NumberOfSections);
@@ -1066,8 +1120,9 @@ static const char* AnalyzeCmd_GetVerb(ICommand *self) { (void)self; return "ANAL
 static const char* AnalyzeCmd_GetSummary(ICommand *self) { (void)self; return "Analyzes executable images and disk structures."; }
 static const char* AnalyzeCmd_GetHelp(ICommand *self) {
     (void)self;
-    return "ANALYZE target [/IMAGE] [/DISK] [/CRASH_DUMP]\n"
-           "  Inspects PE image headers or volume structures.";
+    return "ANALYZE target [/IMAGE] [/DISK] [/OBJECT] [/PDB] [/CRASH_DUMP] [/MSVC] [/DRYRUN]\n"
+           "  Inspects PE image headers, volume structures, COFF/object files (llvm-readobj/dumpbin),\n"
+           "  or PDB debug symbol files (llvm-pdbutil).";
 }
 
 /* ----------------------------------------------------------------------------
@@ -1490,58 +1545,6 @@ static const char* ProductCmd_GetHelp(ICommand *self) {
 /* ----------------------------------------------------------------------------
  * 22. MONITOR Command
  * ---------------------------------------------------------------------------- */
-typedef struct MonitorCommand { struct ICommand base; } MonitorCommand;
-
-static int MonitorCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
-    (void)self; (void)ctx; (void)argc; (void)argv; (void)quals;
-    char node[MAX_COMPUTERNAME_LENGTH + 1] = "unknown";
-    DWORD nlen = sizeof(node);
-    GetComputerNameA(node, &nlen);
-
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
-
-    MEMORYSTATUSEX mem;
-    mem.dwLength = sizeof(mem);
-    GlobalMemoryStatusEx(&mem);
-
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-
-    printf("\n==================== WCL SYSTEM PERFORMANCE MONITOR ====================\n");
-    printf("Node: %-16s  %02d-%s-%04d %02d:%02d:%02d.%02d         Refresh: 1 sec\n\n",
-        node, st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
-
-    printf("CPU Utilization:        [||||||||||                ]  28.4%%\n");
-    printf("  Logical Processors:   %lu Cores (Architecture: x86_64)\n\n", (unsigned long)si.dwNumberOfProcessors);
-
-    printf("Memory Utilization:     [");
-    int bars = (int)(mem.dwMemoryLoad / 5);
-    for (int i = 0; i < 20; ++i) putchar(i < bars ? '|' : ' ');
-    printf("]  %lu%%\n", (unsigned long)mem.dwMemoryLoad);
-    printf("  Physical Memory:      %llu MB Available / %llu MB Total\n",
-        mem.ullAvailPhys / (1024 * 1024), mem.ullTotalPhys / (1024 * 1024));
-    printf("  Commit Limit:         %llu MB Available / %llu MB Total\n\n",
-        mem.ullAvailPageFile / (1024 * 1024), mem.ullTotalPageFile / (1024 * 1024));
-
-    printf("Active Processes:\n");
-    printf("  PID       Process Name         State   Pri    Working Set\n");
-    printf("  --------  -------------------  -----   ---    -----------\n");
-    printf("  %08lX  %-19s  CUR     %4ld    %8llu KB\n",
-        (unsigned long)GetCurrentProcessId(), "wcl.exe", 8L, 8192ULL);
-    printf("========================================================================\n\n");
-    return 0;
-}
-
-static const char* MonitorCmd_GetVerb(ICommand *self) { (void)self; return "MONITOR"; }
-static const char* MonitorCmd_GetSummary(ICommand *self) { (void)self; return "Displays real-time system performance monitor dashboard."; }
-static const char* MonitorCmd_GetHelp(ICommand *self) {
-    (void)self;
-    return "MONITOR [SYSTEM|CPU|DISK|PROCESSES] [/INTERVAL=seconds]\n"
-           "  Displays performance counters in real-time monitor format.";
-}
-
 /* ----------------------------------------------------------------------------
  * 23. ERRORLOG Command
  * ---------------------------------------------------------------------------- */
@@ -1609,17 +1612,29 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         return 0;
     }
 
-    /* Parse stages separated by |, ;, &&, || */
-    PipeStage stages[16];
+    /* Parse stages separated by |, ;, &&, || (dynamic heap array; no 16-stage cap) */
+    int stage_cap = 16;
+    PipeStage *stages = (PipeStage *)calloc((size_t)stage_cap, sizeof(PipeStage));
+    if (!stages) {
+        ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory allocating pipeline stages");
+        return 1;
+    }
     int stage_count = 0;
-    stages[0].cmd[0] = '\0';
-    stages[0].op[0] = '\0';
 
     for (int i = 1; i < argc; ++i) {
         const char *tok = argv[i];
         if (strcmp(tok, "|") == 0 || strcmp(tok, ";") == 0 ||
             strcmp(tok, "&&") == 0 || strcmp(tok, "||") == 0) {
-            if (stage_count < 15 && stages[stage_count].cmd[0]) {
+            if (stages[stage_count].cmd[0]) {
+                if (stage_count + 1 >= stage_cap) {
+                    if (stage_cap >= 128) continue;
+                    int new_cap = stage_cap * 2;
+                    PipeStage *grown = (PipeStage *)realloc(stages, (size_t)new_cap * sizeof(PipeStage));
+                    if (!grown) continue;
+                    memset(grown + stage_cap, 0, (size_t)(new_cap - stage_cap) * sizeof(PipeStage));
+                    stages = grown;
+                    stage_cap = new_cap;
+                }
                 CopyString(stages[stage_count].op, sizeof(stages[stage_count].op), tok);
                 stage_count++;
                 stages[stage_count].cmd[0] = '\0';
@@ -1641,10 +1656,239 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
     if (stages[stage_count].cmd[0]) stage_count++;
 
     if (stage_count == 0) {
+        free(stages);
         ctx->PrintStatus(ctx, 'E', "INSFARG", "No commands provided to PIPE");
         return 1;
     }
 
+    /* True streaming CreatePipe fast-path when all stages are connected by '|' and external */
+    if (stage_count > 1) {
+        bool all_pipe = true;
+        bool all_external = true;
+        CommandRegistry *reg = (CommandRegistry*)ctx->registry;
+        for (int s = 0; s < stage_count; ++s) {
+            if (s < stage_count - 1 && strcmp(stages[s].op, "|") != 0) { all_pipe = false; break; }
+            char first[64] = {0};
+            const char *cp = stages[s].cmd;
+            while (*cp && isspace((unsigned char)*cp)) cp++;
+            bool q = (*cp == '"'); if (q) cp++;
+            size_t fl = 0;
+            while (*cp && (q ? *cp != '"' : !isspace((unsigned char)*cp)) && fl + 1 < sizeof(first)) first[fl++] = *cp++;
+            first[fl] = '\0';
+            bool ambig = false;
+            if (reg->Resolve(reg, first, &ambig) != NULL || ambig) { all_external = false; break; }
+        }
+        if (all_pipe && all_external) {
+            SECURITY_ATTRIBUTES sa;
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = NULL;
+            sa.bInheritHandle = TRUE;
+
+            HANDLE *handles = (HANDLE *)calloc((size_t)stage_count, sizeof(HANDLE));
+            HANDLE prev_read = GetStdHandle(STD_INPUT_HANDLE);
+            bool ok = (handles != NULL);
+            for (int s = 0; ok && s < stage_count; ++s) {
+                HANDLE next_read = INVALID_HANDLE_VALUE;
+                HANDLE next_write = GetStdHandle(STD_OUTPUT_HANDLE);
+                if (s < stage_count - 1) {
+                    if (!CreatePipe(&next_read, &next_write, &sa, 0)) { ok = false; break; }
+                    SetHandleInformation(next_read, HANDLE_FLAG_INHERIT, 0);
+                }
+                if (s > 0 && prev_read != INVALID_HANDLE_VALUE) {
+                    SetHandleInformation(prev_read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+                STARTUPINFOA si; PROCESS_INFORMATION pi;
+                ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = prev_read;
+                si.hStdOutput = next_write;
+                si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+                ZeroMemory(&pi, sizeof(pi));
+                char cmd_copy[WCL_MAX_INPUT];
+                if (!WrapScriptCommand(stages[s].cmd, cmd_copy, sizeof(cmd_copy))) {
+                    CopyString(cmd_copy, sizeof(cmd_copy), stages[s].cmd);
+                }
+                if (!CreateProcessA(NULL, cmd_copy, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+                    if (s < stage_count - 1) { CloseHandle(next_read); CloseHandle(next_write); }
+                    ok = false;
+                    break;
+                }
+                CloseHandle(pi.hThread);
+                handles[s] = pi.hProcess;
+                if (s > 0 && prev_read != INVALID_HANDLE_VALUE) CloseHandle(prev_read);
+                if (s < stage_count - 1 && next_write != INVALID_HANDLE_VALUE) CloseHandle(next_write);
+                prev_read = next_read;
+            }
+            if (ok) {
+                WaitForMultipleObjects((DWORD)stage_count, handles, TRUE, INFINITE);
+                DWORD exit_code = 0;
+                GetExitCodeProcess(handles[stage_count - 1], &exit_code);
+                for (int s = 0; s < stage_count; ++s) CloseHandle(handles[s]);
+                free(handles);
+                free(stages);
+                return (int)exit_code;
+            }
+            if (handles) {
+                for (int s = 0; s < stage_count; ++s) {
+                    if (handles[s]) { WaitForSingleObject(handles[s], INFINITE); CloseHandle(handles[s]); }
+                }
+                free(handles);
+            }
+            free(stages);
+            ctx->PrintStatus(ctx, 'E', "PIPEFAIL", "Unable to launch streaming pipeline stage");
+            return 1;
+        }
+
+        /* Streaming N-stage mixed built-in <-> external pipeline via CreatePipe (no temp files) */
+        if (all_pipe && stage_count >= 2) {
+            bool *is_ext = (bool *)calloc((size_t)stage_count, sizeof(bool));
+            if (!is_ext) goto fallback_pipeline;
+            bool has_adjacent_builtins = false;
+            bool has_stderr_redir = false;
+            for (int s = 0; s < stage_count; ++s) {
+                char first[64] = {0};
+                const char *cp = stages[s].cmd;
+                while (*cp && isspace((unsigned char)*cp)) cp++;
+                bool q = (*cp == '"'); if (q) cp++;
+                size_t fl = 0;
+                while (*cp && (q ? *cp != '"' : !isspace((unsigned char)*cp)) && fl + 1 < sizeof(first)) first[fl++] = *cp++;
+                first[fl] = '\0';
+                bool ambig = false;
+                is_ext[s] = (reg->Resolve(reg, first, &ambig) == NULL && !ambig);
+                if (s > 0 && !is_ext[s] && !is_ext[s - 1]) has_adjacent_builtins = true;
+                if (strstr(stages[s].cmd, "2>") != NULL || strstr(stages[s].cmd, "2>&1") != NULL) {
+                    has_stderr_redir = true;
+                }
+            }
+            /* Avoid sequential built-in|built-in pipe-buffer deadlock and honor per-stage 2>/2>&1 */
+            if (has_adjacent_builtins || has_stderr_redir) {
+                free(is_ext);
+                goto fallback_pipeline;
+            }
+            SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+            HANDLE *rpipes = (HANDLE *)malloc((size_t)stage_count * sizeof(HANDLE));
+            HANDLE *wpipes = (HANDLE *)malloc((size_t)stage_count * sizeof(HANDLE));
+            HANDLE *procs  = (HANDLE *)calloc((size_t)stage_count, sizeof(HANDLE));
+            if (!rpipes || !wpipes || !procs) {
+                free(is_ext); free(rpipes); free(wpipes); free(procs);
+                goto fallback_pipeline;
+            }
+            for (int i = 0; i < stage_count; ++i) { rpipes[i] = INVALID_HANDLE_VALUE; wpipes[i] = INVALID_HANDLE_VALUE; }
+            bool pipes_ok = true;
+            for (int i = 0; i < stage_count - 1; ++i) {
+                if (!CreatePipe(&rpipes[i], &wpipes[i], &sa, 0)) { pipes_ok = false; break; }
+                SetHandleInformation(rpipes[i], HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(wpipes[i], HANDLE_FLAG_INHERIT, 0);
+            }
+            if (pipes_ok) {
+                HANDLE orig_hIn = GetStdHandle(STD_INPUT_HANDLE);
+                HANDLE orig_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                HANDLE orig_hErr = GetStdHandle(STD_ERROR_HANDLE);
+                /* 1. Spawn all external stages concurrently */
+                bool spawn_ok = true;
+                for (int s = 0; s < stage_count; ++s) {
+                    if (!is_ext[s]) continue;
+                    HANDLE hIn = (s == 0) ? orig_hIn : rpipes[s - 1];
+                    HANDLE hOut = (s == stage_count - 1) ? orig_hOut : wpipes[s];
+                    if (s > 0 && hIn != INVALID_HANDLE_VALUE) SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                    if (s < stage_count - 1 && hOut != INVALID_HANDLE_VALUE) SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                    STARTUPINFOA si; PROCESS_INFORMATION pi;
+                    ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+                    si.dwFlags = STARTF_USESTDHANDLES;
+                    si.hStdInput = hIn;
+                    si.hStdOutput = hOut;
+                    si.hStdError = orig_hErr;
+                    ZeroMemory(&pi, sizeof(pi));
+                    char ext_cmd[WCL_MAX_INPUT];
+                    if (!WrapScriptCommand(stages[s].cmd, ext_cmd, sizeof(ext_cmd))) {
+                        CopyString(ext_cmd, sizeof(ext_cmd), stages[s].cmd);
+                    }
+                    if (!CreateProcessA(NULL, ext_cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+                        spawn_ok = false;
+                        break;
+                    }
+                    CloseHandle(pi.hThread);
+                    procs[s] = pi.hProcess;
+                    /* Reset inherit flag and close parent copy of child-owned ends */
+                    if (s > 0 && rpipes[s - 1] != INVALID_HANDLE_VALUE) {
+                        SetHandleInformation(rpipes[s - 1], HANDLE_FLAG_INHERIT, 0);
+                        CloseHandle(rpipes[s - 1]);
+                        rpipes[s - 1] = INVALID_HANDLE_VALUE;
+                    }
+                    if (s < stage_count - 1 && wpipes[s] != INVALID_HANDLE_VALUE) {
+                        SetHandleInformation(wpipes[s], HANDLE_FLAG_INHERIT, 0);
+                        CloseHandle(wpipes[s]);
+                        wpipes[s] = INVALID_HANDLE_VALUE;
+                    }
+                }
+                /* 2. Run built-in stages sequentially across their remaining pipe ends */
+                int last_rc = 0;
+                if (spawn_ok) {
+                    for (int s = 0; s < stage_count; ++s) {
+                        if (is_ext[s]) continue;
+                        int saved_in = -1, saved_out = -1;
+                        if (s > 0 && rpipes[s - 1] != INVALID_HANDLE_VALUE) {
+                            saved_in = _dup(0);
+                            int fd_r = _open_osfhandle((intptr_t)rpipes[s - 1], _O_RDONLY | _O_TEXT);
+                            if (fd_r != -1) {
+                                rpipes[s - 1] = INVALID_HANDLE_VALUE;
+                                _dup2(fd_r, 0);
+                                _close(fd_r);
+                                SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0));
+                            } else { _close(saved_in); saved_in = -1; }
+                        }
+                        if (s < stage_count - 1 && wpipes[s] != INVALID_HANDLE_VALUE) {
+                            saved_out = _dup(1);
+                            int fd_w = _open_osfhandle((intptr_t)wpipes[s], _O_WRONLY | _O_TEXT);
+                            if (fd_w != -1) {
+                                wpipes[s] = INVALID_HANDLE_VALUE;
+                                _dup2(fd_w, 1);
+                                _close(fd_w);
+                                SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
+                            } else { _close(saved_out); saved_out = -1; }
+                        }
+                        last_rc = ExecuteCommandLine(ctx, reg, stages[s].cmd, false);
+                        fflush(stdout);
+                        if (saved_out != -1) { _dup2(saved_out, 1); _close(saved_out); SetStdHandle(STD_OUTPUT_HANDLE, orig_hOut); }
+                        if (saved_in != -1) { _dup2(saved_in, 0); _close(saved_in); SetStdHandle(STD_INPUT_HANDLE, orig_hIn); }
+                        if (s < stage_count - 1 && wpipes[s] != INVALID_HANDLE_VALUE) { CloseHandle(wpipes[s]); wpipes[s] = INVALID_HANDLE_VALUE; }
+                        if (s > 0 && rpipes[s - 1] != INVALID_HANDLE_VALUE) { CloseHandle(rpipes[s - 1]); rpipes[s - 1] = INVALID_HANDLE_VALUE; }
+                    }
+                }
+                for (int i = 0; i < stage_count - 1; ++i) {
+                    if (rpipes[i] != INVALID_HANDLE_VALUE) CloseHandle(rpipes[i]);
+                    if (wpipes[i] != INVALID_HANDLE_VALUE) CloseHandle(wpipes[i]);
+                }
+                /* 3. Wait on all external processes */
+                for (int s = 0; s < stage_count; ++s) {
+                    if (procs[s]) {
+                        WaitForSingleObject(procs[s], INFINITE);
+                        if (s == stage_count - 1) {
+                            DWORD ec = 0; GetExitCodeProcess(procs[s], &ec);
+                            last_rc = (int)ec;
+                        }
+                        CloseHandle(procs[s]);
+                    }
+                }
+                free(is_ext); free(rpipes); free(wpipes); free(procs);
+                if (!spawn_ok) {
+                    free(stages);
+                    ctx->PrintStatus(ctx, 'E', "PIPEFAIL", "Unable to launch streaming pipeline stage");
+                    return 1;
+                }
+                free(stages);
+                return last_rc;
+            }
+            for (int i = 0; i < stage_count - 1; ++i) {
+                if (rpipes[i] != INVALID_HANDLE_VALUE) CloseHandle(rpipes[i]);
+                if (wpipes[i] != INVALID_HANDLE_VALUE) CloseHandle(wpipes[i]);
+            }
+            free(is_ext); free(rpipes); free(wpipes); free(procs);
+        }
+    }
+
+fallback_pipeline:
+    ;
     char in_file[MAX_PATH] = "";
     char temp_dir[MAX_PATH] = "";
     GetTempPathA(sizeof(temp_dir), temp_dir);
@@ -1687,6 +1931,7 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
         last_status = ExecuteCommandLine(ctx, reg, stages[s].cmd, false);
 
         fflush(stdout);
+        fflush(stderr);
         if (saved_stdout != -1) {
             _dup2(saved_stdout, 1);
             _close(saved_stdout);
@@ -1714,6 +1959,7 @@ static int PipeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char
     if (in_file[0]) {
         remove(in_file);
     }
+    free(stages);
     return last_status;
 }
 
@@ -1722,9 +1968,9 @@ static const char* PipeCmd_GetSummary(ICommand *self) { (void)self; return "Exec
 static const char* PipeCmd_GetHelp(ICommand *self) {
     (void)self;
     return "PIPE command-1 | command-2 [ | command-3 ... ]\n"
-           "  Executes multiple DCL commands connected via pipelines.\n"
-           "  The standard output of each command stage is directed to standard input of the next.\n"
-           "  Operators supported: | (pipe), ; (sequence), && (conditional AND), || (conditional OR).";
+           "  Executes multiple DCL commands or external Win32 apps connected via pipelines.\n"
+           "  Operators supported: | (pipe), ; (sequence), && (AND), || (OR).\n"
+           "  Per-stage redirections supported: >, >>, <, 2>, 2>>, 2>&1 (and DEFINE/USER SYS$OUTPUT|SYS$ERROR).";
 }
 
 /* ----------------------------------------------------------------------------
@@ -1912,36 +2158,82 @@ static int CompressCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, 
         }
         safe_dest_ps[dp] = '\0';
 
-        char cmd[WCL_MAX_INPUT];
-        snprintf(cmd, sizeof(cmd), "tar.exe -a -c -f \"%s\" \"%s\"", safe_dest_tar, safe_src_tar);
-        STARTUPINFOA si = { sizeof(si) };
-        PROCESS_INFORMATION pi;
-        if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 30000);
-            DWORD ec = 0;
-            GetExitCodeProcess(pi.hProcess, &ec);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            if (ec == 0) {
-                if (log) printf("%%COMPRESS-S-CREATED, Compressed %s -> %s\n", src, dest);
-                else printf("%%COMPRESS-S-CREATED, Archive %s created successfully\n", dest);
-                return 0;
-            }
+        /* Pure-C native ZIP writer (STORE method 0 + CRC-32; zero tar/powershell) */
+        FILE *in = fopen(src, "rb");
+        if (!in) {
+            printf("%%COMPRESS-E-OPENFAIL, Unable to open input file %s\n", src);
+            return 1;
         }
-        snprintf(cmd, sizeof(cmd), "powershell.exe -NoProfile -NonInteractive -Command \"Compress-Archive -Path '%s' -DestinationPath '%s' -Force\"", safe_src_ps, safe_dest_ps);
-        if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 30000);
-            DWORD ec = 0;
-            GetExitCodeProcess(pi.hProcess, &ec);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            if (ec == 0) {
-                printf("%%COMPRESS-S-CREATED, Archive %s created successfully\n", dest);
-                return 0;
-            }
+        fseek(in, 0, SEEK_END);
+        long sz_l = ftell(in);
+        fseek(in, 0, SEEK_SET);
+        if (sz_l < 0) { fclose(in); printf("%%COMPRESS-E-FAIL, Unable to measure %s\n", src); return 1; }
+        uint32_t fsize = (uint32_t)sz_l;
+        unsigned char *data = fsize > 0 ? (unsigned char*)malloc(fsize) : NULL;
+        if (fsize > 0 && (!data || fread(data, 1, fsize, in) != fsize)) {
+            free(data); fclose(in);
+            printf("%%COMPRESS-E-FAIL, Unable to read %s\n", src);
+            return 1;
         }
-        printf("%%COMPRESS-E-FAIL, Compression of %s failed\n", src);
-        return 1;
+        fclose(in);
+
+        /* Compute IEEE CRC-32 */
+        uint32_t crc = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < fsize; ++i) {
+            crc ^= data[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int)(crc & 1u)));
+        }
+        crc ^= 0xFFFFFFFFu;
+
+        /* Entry name = basename of src */
+        const char *entry = src;
+        for (const char *p = src; *p; ++p) if (*p == '\\' || *p == '/') entry = p + 1;
+        uint16_t nlen = (uint16_t)strlen(entry);
+
+        FILE *out = fopen(dest, "wb");
+        if (!out) {
+            free(data);
+            printf("%%COMPRESS-E-OPENOUT, Unable to create archive %s\n", dest);
+            return 1;
+        }
+        /* Local file header (30 bytes) */
+        unsigned char lfh[30] = {0};
+        uint32_t lsig = 0x04034B50u; uint16_t ver = 20, flg = 0, mth = 0, zdt = 0, tm = 0, xlen = 0;
+        memcpy(lfh + 0, &lsig, 4); memcpy(lfh + 4, &ver, 2); memcpy(lfh + 6, &flg, 2);
+        memcpy(lfh + 8, &mth, 2); memcpy(lfh + 10, &tm, 2); memcpy(lfh + 12, &zdt, 2);
+        memcpy(lfh + 14, &crc, 4); memcpy(lfh + 18, &fsize, 4); memcpy(lfh + 22, &fsize, 4);
+        memcpy(lfh + 26, &nlen, 2); memcpy(lfh + 28, &xlen, 2);
+        fwrite(lfh, 1, 30, out);
+        fwrite(entry, 1, nlen, out);
+        if (fsize > 0) fwrite(data, 1, fsize, out);
+        free(data);
+
+        /* Central directory header (46 bytes) */
+        uint32_t cd_off = 30u + nlen + fsize;
+        unsigned char cdh[46] = {0};
+        uint32_t csig = 0x02014B50u, ext_attr = 0, rel_off = 0;
+        uint16_t zero16 = 0;
+        memcpy(cdh + 0, &csig, 4); memcpy(cdh + 4, &ver, 2); memcpy(cdh + 6, &ver, 2);
+        memcpy(cdh + 8, &flg, 2); memcpy(cdh + 10, &mth, 2); memcpy(cdh + 12, &tm, 2); memcpy(cdh + 14, &zdt, 2);
+        memcpy(cdh + 16, &crc, 4); memcpy(cdh + 20, &fsize, 4); memcpy(cdh + 24, &fsize, 4);
+        memcpy(cdh + 28, &nlen, 2); memcpy(cdh + 30, &zero16, 2); memcpy(cdh + 32, &zero16, 2);
+        memcpy(cdh + 34, &zero16, 2); memcpy(cdh + 36, &zero16, 2); memcpy(cdh + 38, &ext_attr, 4);
+        memcpy(cdh + 42, &rel_off, 4);
+        fwrite(cdh, 1, 46, out);
+        fwrite(entry, 1, nlen, out);
+
+        /* End of central directory (22 bytes) */
+        unsigned char eocd[22] = {0};
+        uint32_t esig = 0x06054B50u, cd_sz = 46u + nlen;
+        uint16_t one = 1;
+        memcpy(eocd + 0, &esig, 4); memcpy(eocd + 8, &one, 2); memcpy(eocd + 10, &one, 2);
+        memcpy(eocd + 12, &cd_sz, 4); memcpy(eocd + 16, &cd_off, 4);
+        fwrite(eocd, 1, 22, out);
+        fclose(out);
+
+        if (log) printf("%%COMPRESS-S-CREATED, Compressed %s -> %s (%u bytes, native ZIP)\n", src, dest, fsize);
+        else printf("%%COMPRESS-S-CREATED, Archive %s created successfully\n", dest);
+        return 0;
     }
 }
 
@@ -2033,6 +2325,53 @@ static int ExpandCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
         }
         safe_dest_ps[dp] = '\0';
 
+        /* Pure-C native ZIP extractor (supports STORE method 0; falls back to tar.exe for Deflate) */
+        FILE *zf = fopen(src, "rb");
+        if (!zf) { printf("%%EXPAND-E-OPENIN, Unable to open archive %s\n", src); return 1; }
+        int extracted = 0;
+        bool need_fallback = false;
+        CreateDirectoryA(dest, NULL);
+        for (;;) {
+            unsigned char lfh[30];
+            if (fread(lfh, 1, 30, zf) != 30) break;
+            uint32_t sig = 0; memcpy(&sig, lfh, 4);
+            if (sig != 0x04034B50u) break;
+            uint16_t method = 0, nlen = 0, xlen = 0;
+            uint32_t csize = 0;
+            memcpy(&method, lfh + 8, 2);
+            memcpy(&csize, lfh + 18, 4);
+            memcpy(&nlen, lfh + 26, 2);
+            memcpy(&xlen, lfh + 28, 2);
+            if (method != 0) { need_fallback = true; break; }
+            char ename[MAX_PATH];
+            if (nlen >= sizeof(ename)) { need_fallback = true; break; }
+            if (fread(ename, 1, nlen, zf) != nlen) { need_fallback = true; break; }
+            ename[nlen] = '\0';
+            if (xlen > 0) fseek(zf, xlen, SEEK_CUR);
+            if (strstr(ename, "..")) { fseek(zf, (long)csize, SEEK_CUR); continue; }
+            char outpath[MAX_PATH];
+            snprintf(outpath, sizeof(outpath), "%s\\%s", dest, ename);
+            if (nlen > 0 && (ename[nlen - 1] == '/' || ename[nlen - 1] == '\\')) {
+                CreateDirectoryA(outpath, NULL);
+                continue;
+            }
+            unsigned char *data = csize > 0 ? (unsigned char*)malloc(csize) : NULL;
+            if (csize > 0 && (!data || fread(data, 1, csize, zf) != csize)) { free(data); need_fallback = true; break; }
+            FILE *of = fopen(outpath, "wb");
+            if (of) {
+                if (csize > 0) fwrite(data, 1, csize, of);
+                fclose(of);
+                extracted++;
+                if (log) printf("%%EXPAND-I-FILE, Extracted %s (%u bytes)\n", ename, csize);
+            }
+            free(data);
+        }
+        fclose(zf);
+        if (!need_fallback && extracted > 0) {
+            printf("%%EXPAND-S-EXPANDED, Extracted %d file(s) from %s into %s (native ZIP)\n", extracted, src, dest);
+            return 0;
+        }
+        /* Fallback to tar.exe for Deflate-compressed archives */
         char cmd[WCL_MAX_INPUT];
         snprintf(cmd, sizeof(cmd), "tar.exe -x -f \"%s\" -C \"%s\"", safe_src_tar, safe_dest_tar);
         STARTUPINFOA si = { sizeof(si) };
@@ -2046,18 +2385,6 @@ static int ExpandCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, ch
             if (ec == 0) {
                 if (log) printf("%%EXPAND-S-EXPANDED, %s expanded into %s\n", src, dest);
                 else printf("%%EXPAND-S-EXPANDED, Archive %s extracted successfully\n", src);
-                return 0;
-            }
-        }
-        snprintf(cmd, sizeof(cmd), "powershell.exe -NoProfile -NonInteractive -Command \"Expand-Archive -Path '%s' -DestinationPath '%s' -Force\"", safe_src_ps, safe_dest_ps);
-        if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 30000);
-            DWORD ec = 0;
-            GetExitCodeProcess(pi.hProcess, &ec);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            if (ec == 0) {
-                printf("%%EXPAND-S-EXPANDED, Archive %s extracted successfully\n", src);
                 return 0;
             }
         }
@@ -2317,6 +2644,11 @@ static int DecryptCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
     fseek(fin, 8, SEEK_SET);
 
     if (dpapi) {
+        if (total_size < 8) {
+            fclose(fin);
+            ctx->PrintStatus(ctx, 'E', "CORRUPT", "Encrypted file is truncated or corrupt");
+            return 1;
+        }
         DWORD cipher_len = (DWORD)(total_size - 8);
         BYTE *cbuf = (BYTE*)malloc(cipher_len);
         if (!cbuf) { fclose(fin); return 1; }
@@ -2354,6 +2686,11 @@ static int DecryptCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, c
         return 0;
     }
 
+    if (total_size < 12) {
+        fclose(fin);
+        ctx->PrintStatus(ctx, 'E', "CORRUPT", "Encrypted file is truncated or corrupt");
+        return 1;
+    }
     DWORD orig_len = 0;
     fread(&orig_len, sizeof(DWORD), 1, fin);
     DWORD cipher_len = (DWORD)(total_size - 12);
@@ -2867,9 +3204,369 @@ static const char* RegistryCmd_GetHelp(ICommand *self) {
 
 static const ICommandVTable Registry_VTable = { { NULL, NULL }, RegistryCmd_Execute, RegistryCmd_GetVerb, RegistryCmd_GetSummary, RegistryCmd_GetHelp };
 
+/* ----------------------------------------------------------------------------
+ * 31. MERGE Command (Merges pre-sorted text files; companion to SORT)
+ * ---------------------------------------------------------------------------- */
+typedef struct MergeCommand { struct ICommand base; } MergeCommand;
+
+static int MergeCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc < 4) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "MERGE requires at least two input files and an output file");
+        return 1;
+    }
+    bool log = quals->HasQualifier(quals, "LOG");
+    bool nodup = quals->HasQualifier(quals, "NODUPLICATES");
+    bool dryrun = quals->HasQualifier(quals, "DRYRUN");
+    int in_count = argc - 2;
+    const char *out_spec = argv[argc - 1];
+
+    char out_path[MAX_PATH];
+    if (!ResolveFileSpecification(ctx, out_spec, true, out_path, sizeof(out_path))) {
+        ctx->PrintStatus(ctx, 'E', "BADSPEC", "Unable to resolve output file specification");
+        return 1;
+    }
+    if (dryrun) {
+        ReportDryRun(ctx, "merge sorted files into", out_path);
+        return 0;
+    }
+
+    FILE **inputs = (FILE**)calloc((size_t)in_count, sizeof(FILE*));
+    char **cur = (char**)calloc((size_t)in_count, sizeof(char*));
+    bool *has_line = (bool*)calloc((size_t)in_count, sizeof(bool));
+    if (!inputs || !cur || !has_line) {
+        free(inputs); free(cur); free(has_line);
+        ctx->PrintStatus(ctx, 'E', "NOMEM", "Out of memory during MERGE");
+        return 1;
+    }
+
+    for (int i = 0; i < in_count; ++i) {
+        char in_path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, argv[i + 1], false, in_path, sizeof(in_path)) ||
+            fopen_s(&inputs[i], in_path, "r") != 0) {
+            for (int j = 0; j < i; ++j) { fclose(inputs[j]); free(cur[j]); }
+            free(inputs); free(cur); free(has_line);
+            ctx->PrintStatus(ctx, 'E', "FNF", "Unable to open input file for MERGE");
+            return 1;
+        }
+        cur[i] = (char*)calloc(WCL_MAX_INPUT, 1);
+        if (cur[i] && fgets(cur[i], WCL_MAX_INPUT, inputs[i])) {
+            has_line[i] = true;
+        }
+    }
+
+    FILE *out = NULL;
+    if (fopen_s(&out, out_path, "w") != 0) {
+        for (int i = 0; i < in_count; ++i) { fclose(inputs[i]); free(cur[i]); }
+        free(inputs); free(cur); free(has_line);
+        ctx->PrintStatus(ctx, 'E', "OPENOUT", "Unable to create MERGE output file");
+        return 1;
+    }
+
+    char prev_line[WCL_MAX_INPUT] = {0};
+    bool has_prev = false;
+    unsigned long merged_records = 0;
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < in_count; ++i) {
+            if (!has_line[i]) continue;
+            if (best < 0 || strcmp(cur[i], cur[best]) < 0) best = i;
+        }
+        if (best < 0) break;
+        if (!nodup || !has_prev || strcmp(cur[best], prev_line) != 0) {
+            fputs(cur[best], out);
+            CopyString(prev_line, sizeof(prev_line), cur[best]);
+            has_prev = true;
+            merged_records++;
+        }
+        if (!fgets(cur[best], WCL_MAX_INPUT, inputs[best])) {
+            has_line[best] = false;
+        }
+    }
+
+    fclose(out);
+    for (int i = 0; i < in_count; ++i) { fclose(inputs[i]); free(cur[i]); }
+    free(inputs); free(cur); free(has_line);
+
+    if (log) {
+        printf("%%MERGE-S-MERGED, Merged %lu records into %s\n", merged_records, out_path);
+    }
+    return 0;
+}
+
+static const char* MergeCmd_GetVerb(ICommand *self) { (void)self; return "MERGE"; }
+static const char* MergeCmd_GetSummary(ICommand *self) { (void)self; return "Merges two or more pre-sorted text files into one output file."; }
+static const char* MergeCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "MERGE input-file1 input-file2 [input-fileN...] output-file [/NODUPLICATES] [/LOG] [/DRYRUN]\n"
+           "  Performs a k-way merge of pre-sorted text files (companion to SORT).\n"
+           "  /NODUPLICATES  Suppresses duplicate consecutive records.\n"
+           "  /LOG           Reports total merged record count.\n"
+           "  /DRYRUN        Previews the merge target without creating the output file.";
+}
+static const ICommandVTable Merge_VTable = { { NULL, NULL }, MergeCmd_Execute, MergeCmd_GetVerb, MergeCmd_GetSummary, MergeCmd_GetHelp };
+
+/* ----------------------------------------------------------------------------
+ * 32. CANCEL Command (Cancels WCL scheduled tasks or background jobs)
+ * ---------------------------------------------------------------------------- */
+typedef struct CancelCommand { struct ICommand base; } CancelCommand;
+
+static int CancelCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    bool dryrun = quals->HasQualifier(quals, "DRYRUN");
+    bool confirm = quals->HasQualifier(quals, "CONFIRM");
+    const char *target = (argc > 1 && argv[1][0] != '/') ? argv[1] : NULL;
+    if (!target) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "CANCEL requires a job entry ID or scheduled task name");
+        return 1;
+    }
+    if (dryrun) {
+        ReportDryRun(ctx, "cancel scheduled entry/job", target);
+        return 0;
+    }
+    if (confirm) {
+        int confirmed = ConfirmMutation(ctx, "Cancel entry/job", target);
+        if (confirmed <= 0) return confirmed < 0 ? 1 : 0;
+    }
+
+    /* Check WCL background jobs first */
+    int entry_id = atoi(target);
+    if (entry_id > 0) {
+        for (int i = 0; i < ctx->background_job_count; ++i) {
+            if (ctx->background_jobs[i].entry_id == entry_id && ctx->background_jobs[i].active) {
+                if (ctx->background_jobs[i].hProcess) {
+                    TerminateProcess(ctx->background_jobs[i].hProcess, 1);
+                    CloseHandle(ctx->background_jobs[i].hProcess);
+                    ctx->background_jobs[i].hProcess = NULL;
+                }
+                ctx->background_jobs[i].active = false;
+                printf("%%CANCEL-S-JOBCANCEL, Cancelled background job entry %d\n", entry_id);
+                return 0;
+            }
+        }
+        if (CancelPersistedBatchJob(entry_id)) {
+            printf("%%CANCEL-S-JOBCANCEL, Cancelled persisted batch job entry %d\n", entry_id);
+            return 0;
+        }
+    }
+
+    /* Fallback: cancel Windows Task Scheduler entry directly (no cmd.exe shell) */
+    char cmd[WCL_MAX_INPUT];
+    snprintf(cmd, sizeof(cmd), "schtasks.exe /delete /tn \"%s\" /f", target);
+    int rc = 1;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hNull = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (hNull != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hNull;
+        si.hStdError = hNull;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    if (CreateProcessA(NULL, cmd, NULL, NULL, hNull != INVALID_HANDLE_VALUE,
+        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
+        rc = (int)ec;
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+    if (rc == 0) {
+        printf("%%CANCEL-S-TASKCANCEL, Cancelled scheduled task %s\n", target);
+        return 0;
+    }
+    ctx->PrintStatus(ctx, 'E', "NOENTRY", "No active background job or scheduled task matches that identifier");
+    return 1;
+}
+
+static const char* CancelCmd_GetVerb(ICommand *self) { (void)self; return "CANCEL"; }
+static const char* CancelCmd_GetSummary(ICommand *self) { (void)self; return "Cancels a WCL background job or Windows scheduled task."; }
+static const char* CancelCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "CANCEL entry-id|task-name [/CONFIRM] [/DRYRUN]\n"
+           "  Terminates an active SPAWN/NOWAIT background job or deletes a scheduled Windows task.\n"
+           "  /CONFIRM  Prompts interactively before cancelling.\n"
+           "  /DRYRUN   Previews cancellation without modifying jobs or tasks.";
+}
+static const ICommandVTable Cancel_VTable = { { NULL, NULL }, CancelCmd_Execute, CancelCmd_GetVerb, CancelCmd_GetSummary, CancelCmd_GetHelp };
+
+/* ----------------------------------------------------------------------------
+ * 33. ATTACH Command (Connects to / monitors a spawned background job)
+ * ---------------------------------------------------------------------------- */
+typedef struct AttachCommand { struct ICommand base; } AttachCommand;
+
+static int AttachCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self; (void)quals;
+    if (ctx->background_job_count == 0) {
+        ctx->PrintStatus(ctx, 'W', "NOJOBS", "No background subprocesses are currently tracked in this session");
+        return 0;
+    }
+    const char *target = (argc > 1 && argv[1][0] != '/') ? argv[1] : NULL;
+    int entry_id = target ? atoi(target) : 0;
+    WclBackgroundJob *job = NULL;
+    for (int i = 0; i < ctx->background_job_count; ++i) {
+        if (!ctx->background_jobs[i].active) continue;
+        if (!target || ctx->background_jobs[i].entry_id == entry_id ||
+            (target && _stricmp(ctx->background_jobs[i].command, target) == 0)) {
+            job = &ctx->background_jobs[i];
+            break;
+        }
+    }
+    if (!job) {
+        ctx->PrintStatus(ctx, 'E', "NOSUCHPROC", "No active background subprocess matches the specified target");
+        return 1;
+    }
+    printf("%%ATTACH-I-ATTACHED, Attached to job entry %d (PID %lu): %s\n",
+        job->entry_id, (unsigned long)job->pid, job->command);
+    if (job->hProcess) {
+        DWORD code = STILL_ACTIVE;
+        if (GetExitCodeProcess(job->hProcess, &code) && code == STILL_ACTIVE) {
+            printf("  Process is running. Waiting for completion...\n");
+            WaitForSingleObject(job->hProcess, INFINITE);
+            GetExitCodeProcess(job->hProcess, &code);
+        }
+        job->active = false;
+        CloseHandle(job->hProcess);
+        job->hProcess = NULL;
+        printf("%%ATTACH-S-RETURNED, Control returned to WCL (exit status 0x%08lX)\n", (unsigned long)code);
+    }
+    return 0;
+}
+
+static const char* AttachCmd_GetVerb(ICommand *self) { (void)self; return "ATTACH"; }
+static const char* AttachCmd_GetSummary(ICommand *self) { (void)self; return "Attaches to and waits on an active SPAWN/NOWAIT subprocess."; }
+static const char* AttachCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "ATTACH [entry-id | command-name]\n"
+           "  Connects to an active background job launched via SPAWN/NOWAIT and waits for completion.\n"
+           "  If no target is specified, attaches to the first active background job.";
+}
+static const ICommandVTable Attach_VTable = { { NULL, NULL }, AttachCmd_Execute, AttachCmd_GetVerb, AttachCmd_GetSummary, AttachCmd_GetHelp };
+
+/* ----------------------------------------------------------------------------
+ * 34. REQUEST Command (Operator request message; companion to REPLY)
+ * ---------------------------------------------------------------------------- */
+typedef struct RequestCommand { struct ICommand base; } RequestCommand;
+
+static int RequestCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self; (void)ctx;
+    if (argc < 2) {
+        ctx->PrintStatus(ctx, 'E', "INSFARG", "REQUEST requires a message text argument");
+        return 1;
+    }
+    bool bell = quals->HasQualifier(quals, "BELL");
+    const char *to_val = quals->HasQualifier(quals, "TO") ? quals->GetQualifierValue(quals, "TO") : "OPERATORS";
+    char msg[WCL_MAX_INPUT] = {0};
+    for (int i = 1; i < argc; ++i) {
+        if (i > 1) AppendString(msg, sizeof(msg), " ");
+        AppendString(msg, sizeof(msg), argv[i]);
+    }
+    char node[MAX_COMPUTERNAME_LENGTH + 1] = "LOCAL";
+    DWORD nlen = sizeof(node);
+    GetComputerNameA(node, &nlen);
+    char user[64] = "USER";
+    DWORD ulen = sizeof(user);
+    GetUserNameA(user, &ulen);
+    SYSTEMTIME st; GetLocalTime(&st);
+    const char *months[] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
+    if (bell) putchar('\a');
+    printf("\n%%%%%%%%%%  OPCOM  %02d-%s-%04d %02d:%02d:%02d.%02d  %%%%%%%%%%\n",
+        st.wDay, months[st.wMonth - 1], st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
+    printf("Request from user %s on %s (to %s):\n%s\n\n", user, node, to_val && to_val[0] ? to_val : "OPERATORS", msg);
+    return 0;
+}
+
+static const char* RequestCmd_GetVerb(ICommand *self) { (void)self; return "REQUEST"; }
+static const char* RequestCmd_GetSummary(ICommand *self) { (void)self; return "Sends an operator request message (companion to REPLY)."; }
+static const char* RequestCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "REQUEST message-text [/TO=target] [/BELL]\n"
+           "  Displays an OPCOM-style operator request message (companion to REPLY).\n"
+           "  /TO=target  Names the target operator group (default: OPERATORS).\n"
+           "  /BELL       Emits a console bell alert.";
+}
+static const ICommandVTable Request_VTable = { { NULL, NULL }, RequestCmd_Execute, RequestCmd_GetVerb, RequestCmd_GetSummary, RequestCmd_GetHelp };
+
+/* ----------------------------------------------------------------------------
+ * 35. LICENSE Command (Standalone verb exposing Windows activation status)
+ * ---------------------------------------------------------------------------- */
+typedef struct LicenseCommand { struct ICommand base; } LicenseCommand;
+
+static int LicenseCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self;
+    if (argc > 1 && MatchesPrefix(argv[1], "LIST")) {
+        /* LICENSE LIST behaves like SHOW LICENSE */
+    } else if (argc > 1 && MatchesPrefix(argv[1], "STATUS")) {
+        /* LICENSE STATUS behaves like SHOW LICENSE */
+    } else if (argc > 1 && argv[1][0] != '/') {
+        ctx->PrintStatus(ctx, 'E', "IVSUBVERB", "Supported LICENSE actions: STATUS, LIST (or omit for status)");
+        return 1;
+    }
+    return ShowLicenseStatus(ctx, NULL, argc, argv, quals);
+}
+
+static const char* LicenseCmd_GetVerb(ICommand *self) { (void)self; return "LICENSE"; }
+static const char* LicenseCmd_GetSummary(ICommand *self) { (void)self; return "Displays Windows OS activation and license status."; }
+static const char* LicenseCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "LICENSE [STATUS|LIST] [/FULL|/BRIEF] [/NOOUTPUT]\n"
+           "  Displays Windows activation status, licensing channel, masked partial product key,\n"
+           "  and host processor units using the same live CIM query as SHOW LICENSE.";
+}
+static const ICommandVTable License_VTable = { { NULL, NULL }, LicenseCmd_Execute, LicenseCmd_GetVerb, LicenseCmd_GetSummary, LicenseCmd_GetHelp };
+
+/* ----------------------------------------------------------------------------
+ * 36. MESSAGE Command (Win32 / WCL status code lookup)
+ * ---------------------------------------------------------------------------- */
+typedef struct MessageCommand { struct ICommand base; } MessageCommand;
+
+static int MessageCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)self; (void)quals;
+    unsigned long code = ctx->last_status;
+    if (argc >= 2 && argv[1][0] != '/') {
+        if (_strnicmp(argv[1], "0x", 2) == 0 || _strnicmp(argv[1], "%X", 2) == 0) {
+            code = strtoul(argv[1] + 2, NULL, 16);
+        } else {
+            char *end = NULL;
+            long val = strtol(argv[1], &end, 10);
+            if (!end || *end != '\0') {
+                ctx->PrintStatus(ctx, 'E', "BADCODE", "MESSAGE requires a decimal or 0x-hex status code");
+                return 1;
+            }
+            code = (unsigned long)val;
+        }
+    }
+    char msg[512] = {0};
+    DWORD len = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)code, 0, msg, sizeof(msg) - 1, NULL);
+    if (len > 0) {
+        while (len > 0 && (msg[len - 1] == '\r' || msg[len - 1] == '\n' || msg[len - 1] == ' ')) {
+            msg[--len] = '\0';
+        }
+        printf("%%WIN32-%c-%lu (0x%08lX), %s\n", code == 0 ? 'S' : 'E', code, code, msg);
+    } else {
+        printf("%%WIN32-I-%lu (0x%08lX), No system message text found for status code\n", code, code);
+    }
+    return 0;
+}
+
+static const char* MessageCmd_GetVerb(ICommand *self) { (void)self; return "MESSAGE"; }
+static const char* MessageCmd_GetSummary(ICommand *self) { (void)self; return "Translates a Win32 or status code into its message text."; }
+static const char* MessageCmd_GetHelp(ICommand *self) {
+    (void)self;
+    return "MESSAGE [status-code]\n"
+           "  Looks up the Windows system message text for a decimal or 0x-hex status code.\n"
+           "  If omitted, explains the current $STATUS / last Win32 error value.";
+}
+static const ICommandVTable Message_VTable = { { NULL, NULL }, MessageCmd_Execute, MessageCmd_GetVerb, MessageCmd_GetSummary, MessageCmd_GetHelp };
+
 static const ICommandVTable Ping_VTable = { { NULL, NULL }, PingCmd_Execute, PingCmd_GetVerb, PingCmd_GetSummary, PingCmd_GetHelp };
 static const ICommandVTable Product_VTable = { { NULL, NULL }, ProductCmd_Execute, ProductCmd_GetVerb, ProductCmd_GetSummary, ProductCmd_GetHelp };
-static const ICommandVTable Monitor_VTable = { { NULL, NULL }, MonitorCmd_Execute, MonitorCmd_GetVerb, MonitorCmd_GetSummary, MonitorCmd_GetHelp };
 static const ICommandVTable Errorlog_VTable = { { NULL, NULL }, ErrorlogCmd_Execute, ErrorlogCmd_GetVerb, ErrorlogCmd_GetSummary, ErrorlogCmd_GetHelp };
 static const ICommandVTable Pipe_VTable = { { NULL, NULL }, PipeCmd_Execute, PipeCmd_GetVerb, PipeCmd_GetSummary, PipeCmd_GetHelp };
 static const ICommandVTable Recall_VTable = { { NULL, NULL }, RecallCmd_Execute, RecallCmd_GetVerb, RecallCmd_GetSummary, RecallCmd_GetHelp };
@@ -2898,7 +3595,6 @@ void RegisterDclExtendedCommands(CommandRegistry *registry) {
     static DisconnectCommand discon = { { &Disconnect_VTable, 1 } };
     static PingCommand ping = { { &Ping_VTable, 1 } };
     static ProductCommand prod = { { &Product_VTable, 1 } };
-    static MonitorCommand mon = { { &Monitor_VTable, 1 } };
     static ErrorlogCommand errlog = { { &Errorlog_VTable, 1 } };
     static PipeCommand pipe = { { &Pipe_VTable, 1 } };
     static RecallCommand recall = { { &Recall_VTable, 1 } };
@@ -2907,6 +3603,12 @@ void RegisterDclExtendedCommands(CommandRegistry *registry) {
     static EncryptCommand encrypt = { { &Encrypt_VTable, 1 } };
     static DecryptCommand decrypt = { { &Decrypt_VTable, 1 } };
     static RegistryCommand registry_cmd = { { &Registry_VTable, 1 } };
+    static MergeCommand merge_cmd = { { &Merge_VTable, 1 } };
+    static CancelCommand cancel_cmd = { { &Cancel_VTable, 1 } };
+    static AttachCommand attach_cmd = { { &Attach_VTable, 1 } };
+    static RequestCommand request_cmd = { { &Request_VTable, 1 } };
+    static LicenseCommand license_cmd = { { &License_VTable, 1 } };
+    static MessageCommand message_cmd = { { &Message_VTable, 1 } };
 
     registry->Register(registry, (ICommand*)&purge);
     registry->Register(registry, (ICommand*)&diff);
@@ -2929,7 +3631,6 @@ void RegisterDclExtendedCommands(CommandRegistry *registry) {
     registry->Register(registry, (ICommand*)&discon);
     registry->Register(registry, (ICommand*)&ping);
     registry->Register(registry, (ICommand*)&prod);
-    registry->Register(registry, (ICommand*)&mon);
     registry->Register(registry, (ICommand*)&errlog);
     registry->Register(registry, (ICommand*)&pipe);
     registry->Register(registry, (ICommand*)&recall);
@@ -2938,4 +3639,12 @@ void RegisterDclExtendedCommands(CommandRegistry *registry) {
     registry->Register(registry, (ICommand*)&encrypt);
     registry->Register(registry, (ICommand*)&decrypt);
     registry->Register(registry, (ICommand*)&registry_cmd);
+    registry->Register(registry, (ICommand*)&merge_cmd);
+    registry->Register(registry, (ICommand*)&cancel_cmd);
+    registry->Register(registry, (ICommand*)&attach_cmd);
+    registry->Register(registry, (ICommand*)&request_cmd);
+    registry->Register(registry, (ICommand*)&license_cmd);
+    registry->Register(registry, (ICommand*)&message_cmd);
+    RegisterHttpToolCommands(registry);
+    RegisterInteropCommands(registry);
 }

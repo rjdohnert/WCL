@@ -5,27 +5,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $sourceRoot = Split-Path -Parent $PSScriptRoot
-$sourceFiles = @(
-    "core\preamble.c",
-    "core\symbols_lexicals.c",
-    "core\context_files.c",
-    "commands\directory.c",
-    "commands\show.c",
-    "commands\file_operations.c",
-    "commands\process.c",
-    "platform\windows\scheduler.c",
-    "commands\file_channels.c",
-    "core\registry.c",
-    "platform\windows\volume_operations.c",
-    "commands\help.c",
-    "core\parser_conditions.c",
-    "scripting\procedure.c",
-    "core\execution.c",
-    "commands\dcl_extended.c",
-    "editor\iris.c",
-    "core\history.c",
-    "app\main.c"
-) | ForEach-Object { Join-Path $sourceRoot $_ }
+$repoRoot = Split-Path -Parent $sourceRoot
+$sourcesFile = Join-Path $repoRoot "build\sources.txt"
+$sourceFiles = Get-Content -LiteralPath $sourcesFile |
+    Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") } |
+    ForEach-Object { Join-Path $sourceRoot $_.Trim() }
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wcl-regression-" + [guid]::NewGuid().ToString("N"))
 $procedureRoot = Join-Path $tempRoot "procedures"
 $fixtureRoot = Join-Path $tempRoot "fixtures"
@@ -51,8 +35,14 @@ function Invoke-Procedure {
     $procedure = Join-Path $procedureRoot ($Name + ".com")
     [System.IO.File]::WriteAllLines($procedure, $Commands, [System.Text.Encoding]::ASCII)
     $processArguments = @("@$procedure") + $Parameters
-    $outputLines = & $executable @processArguments 2>&1
-    $exitCode = $LASTEXITCODE
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $outputLines = & $executable @processArguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
     return [pscustomobject]@{
         ExitCode = $exitCode
         Output = ($outputLines | Out-String)
@@ -115,8 +105,8 @@ try {
         "ALLOCATE", "MOUNT", "DISMOUNT", "INITIALIZE"
     )
     $helpResult = Assert-Procedure "help-catalog" @("HELP") 0 "Available Commands"
-    Assert-True "help reports WCL version" ($helpResult.Output -match "WCL Version: 9\.2-2026") `
-        "HELP did not report WCL version 9.2-2026"
+    Assert-True "help reports WCL version" ($helpResult.Output -match "WCL Version: 9\.5-2026") `
+        "HELP did not report WCL version 9.5-2026"
     foreach ($verb in $builtIns) {
         Assert-True "help lists $verb" ($helpResult.Output -match "(?m)^\s+$([regex]::Escape($verb))\s+-") `
             "HELP output did not list $verb"
@@ -630,6 +620,742 @@ try {
     Assert-Procedure "submit-dryrun" @(
         "SUBMIT `"$childProcedure`" /AFTER=2099-12-31T23:59 /DRYRUN"
     ) 0 "DRYRUN"
+
+    # MONITOR Tests
+    Assert-Procedure "monitor-default" @("MONITOR") 0 "SYSTEM OVERVIEW"
+    Assert-Procedure "monitor-cpu" @("MONITOR CPU") 0 "CPU MULTIPROCESSOR SYSTEM"
+    Assert-Procedure "monitor-processes" @("MONITOR PROCESSES") 0 "TOP CPU TIME PROCESSES"
+    Assert-Procedure "monitor-disk" @("MONITOR DISK") 0 "DISK I/O STATISTICS"
+    Assert-Procedure "monitor-page" @("MONITOR PAGE") 0 "PAGE MANAGEMENT STATISTICS"
+    Assert-Procedure "monitor-modes" @("MONITOR MODES") 0 "PROCESSOR MODES"
+    Assert-Procedure "monitor-states" @("MONITOR STATES") 0 "PROCESS SCHEDULING STATES"
+    Assert-Procedure "monitor-io" @("MONITOR IO") 0 "I/O SYSTEM STATISTICS"
+    Assert-Procedure "monitor-all" @("MONITOR ALL") 0 "SYSTEM PERFORMANCE SUMMARY"
+    Assert-Procedure "monitor-dryrun" @("MONITOR CPU /INTERVAL=2 /COUNT=5 /DRYRUN") 0 "DRYRUN"
+    Assert-Procedure "monitor-confirm-noninteractive" @("MONITOR /CONFIRM") 1 "NOCONSOLE"
+    Assert-Procedure "monitor-summary" @("MONITOR /INTERVAL=1 /COUNT=2 /SUMMARY") 0 "MONITOR SUMMARY REPORT"
+
+    $monOutFile = Join-Path $tempRoot "mon_out.txt"
+    Assert-Procedure "monitor-output" @("MONITOR /OUTPUT=`"$monOutFile`" /INTERVAL=1 /COUNT=1 /NODISPLAY") 0
+    Assert-True "monitor output file created" (Test-Path -LiteralPath $monOutFile) "MONITOR /OUTPUT did not create report file"
+
+    $monRecFile = Join-Path $tempRoot "mon_rec.dat"
+    Assert-Procedure "monitor-record" @("MONITOR /RECORD=`"$monRecFile`" /INTERVAL=1 /COUNT=1 /NODISPLAY") 0
+    Assert-True "monitor record file created" (Test-Path -LiteralPath $monRecFile) "MONITOR /RECORD did not create log file"
+    Assert-Procedure "monitor-playback" @("MONITOR /PLAYBACK=`"$monRecFile`" /INTERVAL=0") 0 "PLAYBACK: SYSTEM"
+
+    # New Lexical Functions Tests
+    Assert-Procedure "lexical-type" @(
+        "n = 42",
+        "s = `"hello`"",
+        "t1 = F`$TYPE(`"n`")",
+        "t2 = F`$TYPE(`"s`")",
+        "t3 = F`$TYPE(`"missing_sym`")",
+        "WRITE SYS`$OUTPUT `"T1=''t1' T2=''t2' T3=[''t3']`""
+    ) 0 "T1=INTEGER T2=STRING T3=\[\]"
+    Assert-Procedure "lexical-cvtime" @(
+        "d = F`$CVTIME(`"24-DEC-2026 16:30:00.00`", `"COMPARISON`", `"DATE`")",
+        "y = F`$CVTIME(`"24-DEC-2026 16:30:00.00`", `"ABSOLUTE`", `"YEAR`")",
+        "WRITE SYS`$OUTPUT `"''d' Y=''y'`""
+    ) 0 "2026-12-24 Y=2026"
+    Assert-Procedure "lexical-user-proc-dir-mode" @(
+        "u = F`$USER()",
+        "p = F`$PROCESS()",
+        "d = F`$DIRECTORY()",
+        "m = F`$MODE()",
+        "WRITE SYS`$OUTPUT `"U=''u' P=''p' D=''d' M=''m'`""
+    ) 0 "M=BATCH"
+    Assert-Procedure "lexical-message" @(
+        "WRITE SYS`$OUTPUT F`$MESSAGE(0)"
+    ) 0 "%WIN32-S-0"
+    Assert-Procedure "lexical-fao" @(
+        "out = F`$FAO(`"VAL=!AS NUM=!4ZL HEX=!XL`", `"OK`", 7, 255)",
+        "WRITE SYS`$OUTPUT out"
+    ) 0 "VAL=OK NUM=0007 HEX=FF"
+    Assert-Procedure "lexical-cvui-cvsi" @(
+        "u = F`$CVUI(0, 8, `"A`")",
+        "s = F`$CVSI(0, 8, `"A`")",
+        "WRITE SYS`$OUTPUT `"U=''u' S=''s'`""
+    ) 0 "U=65 S=65"
+    Assert-Procedure "lexical-unique" @(
+        "g = F`$UNIQUE()",
+        "WRITE SYS`$OUTPUT g"
+    ) 0 "[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
+    Assert-Procedure "lexical-getqui" @(
+        "j = F`$GETQUI(`"JOB_COUNT`")",
+        "WRITE SYS`$OUTPUT `"JOBS=''j'`""
+    ) 0 "JOBS=\d+"
+
+    # SUBROUTINE / CALL / ENDSUBROUTINE & DECK / EOD Tests
+    Assert-Procedure "procedure-subroutine-call" @(
+        "`$ P1 = `"OUTER`"",
+        "`$ CALL GREET `"WORLD`" `"42`"",
+        "`$ WRITE SYS`$OUTPUT `"AFTER=''P1'`"",
+        "`$ EXIT",
+        "`$ GREET: SUBROUTINE",
+        "`$ WRITE SYS`$OUTPUT `"SUB=''P1':''P2'`"",
+        "`$ ENDSUBROUTINE"
+    ) 0 "SUB=WORLD:42[\s\S]*AFTER=OUTER"
+    Assert-Procedure "procedure-deck-eod" @(
+        "`$ TYPE SYS`$INPUT",
+        "`$ DECK",
+        "INLINE_DECK_LINE_1",
+        "INLINE_DECK_LINE_2",
+        "`$ EOD"
+    ) 0 "INLINE_DECK_LINE_1[\s\S]*INLINE_DECK_LINE_2"
+
+    # New Verbs Tests
+    Assert-Procedure "deallocate-dryrun" @("DEALLOCATE C: /DRYRUN") 0 "DRYRUN"
+    $m1 = Join-Path $fixtureRoot "merge1.txt"
+    $m2 = Join-Path $fixtureRoot "merge2.txt"
+    $mout = Join-Path $fixtureRoot "merged.txt"
+    [System.IO.File]::WriteAllLines($m1, @("apple", "cherry"), [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllLines($m2, @("banana", "cherry", "date"), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "merge-files" @("MERGE `"$m1`" `"$m2`" `"$mout`" /NODUPLICATES /LOG") 0 "Merged 4 records"
+    $moutVersioned = "$mout;1"
+    $moutActual = if (Test-Path -LiteralPath $moutVersioned) { $moutVersioned } else { $mout }
+    Assert-True "merge output sorted deduped" ((Get-Content -LiteralPath $moutActual) -join "," -eq "apple,banana,cherry,date") "MERGE output mismatch"
+    Assert-Procedure "cancel-dryrun" @("CANCEL 99 /DRYRUN") 0 "DRYRUN"
+    Assert-Procedure "attach-nojobs" @("ATTACH") 0 "NOJOBS"
+    Assert-Procedure "request-message" @("REQUEST `"Backup ready`" /TO=OPS") 0 "OPCOM[\s\S]*Backup ready"
+    Assert-Procedure "license-verb" @("LICENSE /BRIEF") 0 "WINDOWS_OS"
+    Assert-Procedure "message-verb" @("MESSAGE 0") 0 "%WIN32-S-0"
+
+    # New SET Subcommands Tests
+    Assert-Procedure "set-security-dryrun" @("SET SECURITY `"$m1`" /ACL=`"Users:RX`" /DRYRUN") 0 "DRYRUN"
+    Assert-Procedure "set-network-dryrun" @("SET NETWORK `"Ethernet`" DISABLE /DRYRUN") 0 "DRYRUN"
+    Assert-Procedure "set-queue-dryrun" @("SET QUEUE WCL_TEST DISABLE /DRYRUN") 0 "DRYRUN"
+    Assert-Procedure "set-symbol" @("SET SYMBOL TEST_S HELLO", "WRITE SYS`$OUTPUT TEST_S") 0 "HELLO"
+    Assert-Procedure "set-key" @("SET KEY F5 `"SHOW TIME`"") 0 "KEYDEF"
+
+    # Internal HELP Check
+    Assert-Procedure "help-lexical-new" @("HELP LEXICAL") 0 "F\`$FAO[\s\S]*F\`$UNIQUE[\s\S]*F\`$GETQUI"
+    Assert-Procedure "help-procedure-new" @("HELP PROCEDURE") 0 "SUBROUTINE[\s\S]*DECK \[/DOLLARS=str\] / EOD"
+    Assert-Procedure "help-merge" @("HELP MERGE") 0 "MERGE input-file1"
+    Assert-Procedure "help-message" @("HELP MESSAGE") 0 "MESSAGE \[status-code\]"
+
+    # Redirection & Scripting Improvements Tests
+    $redirOut = Join-Path $fixtureRoot "redir_out.txt"
+    $redirErr = Join-Path $fixtureRoot "redir_err.txt"
+    Assert-Procedure "redir-stdout-append" @(
+        "WRITE SYS`$OUTPUT `"FIRST`" > `"$redirOut`"",
+        "WRITE SYS`$OUTPUT `"SECOND`" >> `"$redirOut`""
+    ) 0
+    Assert-True "redir stdout append contents" ((Get-Content -LiteralPath $redirOut) -join "," -eq "FIRST,SECOND") "stdout redirection mismatch"
+
+    Assert-Procedure "redir-stderr" @(
+        "DELETE `"$fixtureRoot\no_such_file_xyz.tmp`" 2> `"$redirErr`""
+    ) 1
+    Assert-True "redir stderr captured" ((Get-Content -LiteralPath $redirErr -Raw) -match "%WCL-E-") "stderr redirection did not capture error"
+
+    $userOut = Join-Path $fixtureRoot "def_user_out.txt"
+    Assert-Procedure "define-user-sysoutput" @(
+        "DEFINE/USER SYS`$OUTPUT `"$userOut`"",
+        "WRITE SYS`$OUTPUT `"CAPTURED_VIA_DEFINE_USER`"",
+        "WRITE SYS`$OUTPUT `"BACK_TO_CONSOLE`""
+    ) 0 "BACK_TO_CONSOLE"
+    Assert-True "define/user redirected once" ((Get-Content -LiteralPath $userOut -Raw) -match "CAPTURED_VIA_DEFINE_USER") "DEFINE/USER SYS`$OUTPUT failed"
+
+    $extOut = Join-Path $fixtureRoot "ext_redir.txt"
+    Assert-Procedure "external-handle-inherit" @(
+        "`"$env:ComSpec`" /c echo EXT_OK > `"$extOut`""
+    ) 0
+    Assert-True "external process stdout inherited" ((Get-Content -LiteralPath $extOut -Raw) -match "EXT_OK") "CreateProcessA did not inherit redirected stdout"
+
+    Assert-Procedure "write-plus-concat" @(
+        "CNT = 7",
+        "WRITE SYS`$OUTPUT `"Count: `" + CNT"
+    ) 0 "Count: 7"
+
+    $eofFile = Join-Path $fixtureRoot "eof_lines.txt"
+    [System.IO.File]::WriteAllLines($eofFile, @("L1", "L2"), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "read-eof-branch" @(
+        "`$ OPEN/READ CH `"$eofFile`"",
+        "`$ LOOP:",
+        "`$ READ/END_OF_FILE=DONE CH REC",
+        "`$ WRITE SYS`$OUTPUT `"R=`" + REC",
+        "`$ GOTO LOOP",
+        "`$ DONE:",
+        "`$ CLOSE CH",
+        "`$ WRITE SYS`$OUTPUT `"EOF_REACHED`""
+    ) 0 "R=L1[\s\S]*R=L2[\s\S]*EOF_REACHED"
+
+    Assert-Procedure "deck-dollars" @(
+        "`$ TYPE SYS`$INPUT",
+        "`$ DECK /DOLLARS=END_HERE",
+        "`$ LITERAL_DOLLAR_DATA",
+        "END_HERE"
+    ) 0 "LITERAL_DOLLAR_DATA"
+
+    Assert-Procedure "on-warning-handler" @(
+        "`$ ON WARNING THEN WRITE SYS`$OUTPUT `"WARN_HANDLED`"",
+        "`$ ATTACH"
+    ) 0 "NOJOBS"
+
+    # Developer Tools Tests (DRYRUN + HELP DEVTOOLS)
+    Assert-Procedure "help-devtools" @("HELP DEVTOOLS") 0 "CC / CXX[\s\S]*LINK[\s\S]*LIBRARY[\s\S]*MMS[\s\S]*CMS"
+    Assert-Procedure "dev-cc-dryrun" @("CC main.c /OBJECT=main.obj /OPTIMIZE /DEBUG /STANDARD=c17 /DRYRUN") 0 "clang\.exe"
+    Assert-Procedure "dev-cc-msvc-dryrun" @("CC main.c /OBJECT=main.obj /MSVC /DRYRUN") 0 "cl\.exe"
+    Assert-Procedure "dev-cxx-dryrun" @("CXX app.cpp /OBJECT=app.obj /STANDARD=c++20 /DRYRUN") 0 "clang\+\+\.exe"
+    Assert-Procedure "dev-fortran-dryrun" @("FORTRAN test.f90 /OBJECT=test.obj /DRYRUN") 0 "flang\.exe"
+    Assert-Procedure "dev-macro-dryrun" @("MACRO test.asm /OBJECT=test.obj /DRYRUN") 0 "llvm-ml64\.exe"
+    Assert-Procedure "dev-link-dryrun" @("LINK main.obj /EXECUTABLE=app.exe /DEBUG /SUBSYSTEM=CONSOLE /DRYRUN") 0 "lld-link\.exe"
+    Assert-Procedure "dev-link-msvc-dryrun" @("LINK main.obj /EXECUTABLE=app.exe /MSVC /DRYRUN") 0 "link\.exe"
+    Assert-Procedure "dev-library-dryrun" @("LIBRARY mylib.lib main.obj /CREATE /DRYRUN") 0 "llvm-lib\.exe"
+    Assert-Procedure "dev-library-msvc-dryrun" @("LIBRARY mylib.lib main.obj /CREATE /MSVC /DRYRUN") 0 "lib\.exe"
+    Assert-Procedure "dev-debug-dryrun" @("DEBUG app.exe /DRYRUN") 0 "lldb\.exe"
+    Assert-Procedure "dev-mms-dryrun" @("MMS /DESCRIPTION=Makefile /DRYRUN") 0 "nmake\.exe"
+    Assert-Procedure "dev-resource-dryrun" @("RESOURCE app.rc /OUTPUT=app.res /DRYRUN") 0 "llvm-rc\.exe"
+    Assert-Procedure "dev-format-dryrun" @("FORMAT main.c /INPLACE /STYLE=LLVM /DRYRUN") 0 "clang-format\.exe"
+    Assert-Procedure "dev-tidy-dryrun" @("TIDY main.c /DRYRUN") 0 "clang-tidy\.exe"
+    Assert-Procedure "dev-cms-dryrun" @("CMS STATUS /DRYRUN") 0 "git\.exe"
+    Assert-Procedure "dev-analyze-object-dryrun" @("ANALYZE main.obj /OBJECT /DRYRUN") 0 "llvm-readobj\.exe"
+    Assert-Procedure "dev-analyze-pdb-dryrun" @("ANALYZE app.pdb /PDB /DRYRUN") 0 "llvm-pdbutil\.exe"
+
+    # Cloud & Container Tests
+    Assert-Procedure "help-cloud" @("HELP CLOUD") 0 "CONTAINER[\s\S]*KUBE[\s\S]*AZURE[\s\S]*AWS[\s\S]*F\`$CLOUD"
+    Assert-Procedure "cloud-container-list-dryrun" @("CONTAINER LIST /ALL /DRYRUN") 0 "docker\.exe ps -a"
+    Assert-Procedure "cloud-container-run-dryrun" @("CONTAINER RUN nginx /NAME=web /PORT=8080:80 /DETACH /DRYRUN") 0 "run -d --name web -p 8080:80 nginx"
+    Assert-Procedure "cloud-container-podman-wsl" @("CONTAINER LIST /PODMAN /WSL /DRYRUN") 0 "wsl\.exe`" podman ps"
+    Assert-Procedure "cloud-container-confirm-noninteractive" @("CONTAINER PRUNE /CONFIRM") 1 "NOCONSOLE|NOTOOL"
+    Assert-Procedure "cloud-kube-get-dryrun" @("KUBE GET pods /NAMESPACE=prod /OUTPUT=wide /DRYRUN") 0 "kubectl\.exe get pods -n prod -o wide"
+    Assert-Procedure "cloud-kube-scale-dryrun" @("KUBE SCALE `"deployment/api`" /REPLICAS=3 /NAMESPACE=prod /DRYRUN") 0 "scale deployment/api --replicas=3 -n prod"
+    Assert-Procedure "cloud-kube-helm-dryrun" @("KUBE HELM list /NAMESPACE=prod /DRYRUN") 0 "helm\.exe -n prod list"
+    Assert-Procedure "cloud-azure-vm-dryrun" @("AZURE VM LIST /GROUP=my-rg /DRYRUN") 0 "az\.cmd vm LIST --resource-group my-rg"
+    Assert-Procedure "cloud-azure-aks-dryrun" @("AZURE AKS CREDENTIALS my-cluster /GROUP=my-rg /DRYRUN") 0 "get-credentials my-cluster --resource-group my-rg"
+    Assert-Procedure "cloud-aws-s3-dryrun" @("AWS S3 LIST `"s3://my-bucket/`" /REGION=us-east-1 /DRYRUN") 0 "aws\.exe s3 ls s3://my-bucket/ --region us-east-1"
+    Assert-Procedure "cloud-aws-eks-dryrun" @("AWS EKS KUBECONFIG my-cluster /REGION=us-west-2 /DRYRUN") 0 "update-kubeconfig --name my-cluster --region us-west-2"
+    Assert-Procedure "cloud-copy-s3-dryrun" @("COPY local.txt `"s3://my-bucket/local.txt`" /DRYRUN") 0 "aws\.exe s3 cp"
+    Assert-Procedure "cloud-copy-az-dryrun" @("COPY local.txt `"az://my-cont/local.txt`" /DRYRUN") 0 "az\.cmd storage blob upload"
+    Assert-Procedure "cloud-show-container" @("SHOW CONTAINER") 0 "Container Runtime Status"
+    Assert-Procedure "cloud-show-kube" @("SHOW KUBE") 0 "Kubernetes CLI Status"
+    Assert-Procedure "cloud-show-azure" @("SHOW AZURE") 0 "Azure CLI Status"
+    Assert-Procedure "cloud-show-aws" @("SHOW AWS") 0 "AWS CLI Status"
+    Assert-Procedure "cloud-lexical-fcloud" @(
+        "w = F`$CLOUD(`"WSL_AVAILABLE`")",
+        "e = F`$CLOUD(`"CONTAINER_ENGINE`")",
+        "WRITE SYS`$OUTPUT `"WSL=`" + w + `" ENG=`" + e"
+    ) 0 "WSL=TRUE ENG="
+
+    # HTTP Tools Tests (CURL & WGET)
+    Assert-Procedure "http-help-curl" @("HELP CURL") 0 "CURL `"url`""
+    Assert-Procedure "http-help-wget" @("HELP WGET") 0 "WGET `"url`""
+    Assert-Procedure "http-curl-dryrun" @(
+        "CURL `"https://api.example.com/items`" /METHOD=POST /HEADER=`"Content-Type: application/json`" /HEADER=`"X-Test: 1`" /DATA=`"hello`" /FOLLOW /SILENT /DRYRUN"
+    ) 0 "curl\.exe.*-L -X POST -d hello -sS -H `"Content-Type: application/json`" -H `"X-Test: 1`" https://api\.example\.com/items"
+    Assert-Procedure "http-wget-dryrun" @(
+        "WGET `"https://example.com/app.zip`" /OUTPUT=app.zip /RESUME /TIMEOUT=30 /SILENT /DRYRUN"
+    ) 0 "curl\.exe.*-L -o app\.zip -sS -C - --max-time 30 https://example\.com/app\.zip"
+
+    # Batch Scripting Tests (Immediate SUBMIT + native .BAT execution)
+    Assert-Procedure "submit-immediate-dryrun" @(
+        "SUBMIT `"$childProcedure`" /NAME=MYJOB /LOG_FILE=my.log /PRIORITY=6 /DRYRUN"
+    ) 0 "DRYRUN: would submit immediate batch job"
+    Assert-Procedure "submit-hold" @(
+        "SUBMIT `"$childProcedure`" /NAME=HELDJOB /HOLD"
+    ) 0 "HELDJOB placed on hold"
+
+    $batFile = Join-Path $fixtureRoot "hello.bat"
+    $batOut = Join-Path $fixtureRoot "bat_out.txt"
+    [System.IO.File]::WriteAllLines($batFile, @("@echo off", "echo BAT_SCRIPT_OK %1"), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "run-bat-file" @(
+        "`"$batFile`" ARG1 > `"$batOut`""
+    ) 0
+    Assert-True "bat script output captured" ((Get-Content -LiteralPath $batOut -Raw) -match "BAT_SCRIPT_OK ARG1") "native .bat execution failed"
+
+    # URI unquoted scheme://, F$JSON, and PS bridge tests
+    Assert-Procedure "uri-unquoted-s3" @("AWS S3 LIST s3://my-bucket/ /REGION=us-east-1 /DRYRUN") 0 "aws\.exe s3 ls s3://my-bucket/ --region us-east-1"
+    Assert-Procedure "uri-unquoted-az" @("COPY local.txt az://my-cont/local.txt /DRYRUN") 0 "az\.cmd storage blob upload"
+    Assert-Procedure "uri-unquoted-curl" @("CURL https://example.com/test /HEAD /DRYRUN") 0 "curl\.exe -I https://example\.com/test"
+    Assert-Procedure "lexical-fjson" @(
+        "n = F`$JSON(`"{`"`"user`"`":{`"`"name`"`":`"`"Alice`"`",`"`"ids`"`":[10,20,30]}}`", `"user.name`")",
+        "v = F`$JSON(`"{`"`"user`"`":{`"`"name`"`":`"`"Alice`"`",`"`"ids`"`":[10,20,30]}}`", `"user.ids.1`")",
+        "WRITE SYS`$OUTPUT `"N=''n' V=''v'`""
+    ) 0 "N=Alice V=20"
+    Assert-Procedure "ps-bridge-dryrun" @("PS `"Get-Date`" /JSON /DRYRUN") 0 "powershell\.exe.*ConvertTo-Json -Compress"
+    Assert-Procedure "ps-bridge-live" @("PS `"Write-Output WCL_PS_OK`"") 0 "WCL_PS_OK"
+
+    # QualifierSpec, IRIS /SCRIPT, and streaming PIPE tests
+    Assert-Procedure "qualspec-ps-reject-bad" @("PS `"Get-Date`" /BOGUS") 1 "IVQUAL"
+    Assert-Procedure "qualspec-curl-require-val" @("CURL https://example.com /METHOD") 1 "IVQUAL"
+    Assert-Procedure "qualspec-wget-nolog" @("WGET https://example.com/a.zip /NOLOG /DRYRUN") 0 "curl\.exe"
+
+    $irisSrc = Join-Path $fixtureRoot "iris_src.txt"
+    $irisScript = Join-Path $fixtureRoot "iris_cmds.eve"
+    $irisOut = Join-Path $fixtureRoot "iris_out.txt"
+    [System.IO.File]::WriteAllLines($irisSrc, @("hello world", "second line"), [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllLines($irisScript, @(
+        "FIND WORLD",
+        "REPLACE world WCL",
+        "LINE 2",
+        "INSERT EDITED_",
+        "UNDO",
+        "REDO",
+        "SAVE `"$irisOut`"",
+        "EXIT"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "iris-script-edit" @("IRIS `"$irisSrc`" /SCRIPT=`"$irisScript`" /OUTPUT=`"$irisOut`"") 0
+    $irisText = Get-Content -LiteralPath $irisOut -Raw
+    Assert-True "iris script replace & undo/redo" ($irisText -match "hello WCL" -and $irisText -match "EDITED_second line") "IRIS /SCRIPT output mismatch: $irisText"
+
+    Assert-Procedure "pipe-streaming-external" @(
+        "PIPE `"$env:ComSpec`" `"/c`" echo STREAM_PIPE_OK | findstr STREAM_PIPE_OK"
+    ) 0 "STREAM_PIPE_OK"
+
+    # Batch scripting & .BAT/.CMD improvements
+    $srcBat = Join-Path $fixtureRoot "set_env.bat"
+    [System.IO.File]::WriteAllLines($srcBat, @(
+        "@echo off",
+        "set WCL_SOURCED_VAR=OK_123"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "source-bat-env" @(
+        "SOURCE `"$srcBat`"",
+        "v = F`$TRNLNM(`"WCL_SOURCED_VAR`")",
+        "WRITE SYS`$OUTPUT `"SOURCED=`" + v"
+    ) 0 "SOURCED=OK_123"
+
+    $spaceDir = Join-Path $fixtureRoot "dir with spaces"
+    New-Item -ItemType Directory -Path $spaceDir -Force | Out-Null
+    $switchBat = Join-Path $spaceDir "switch_test.bat"
+    [System.IO.File]::WriteAllLines($switchBat, @(
+        "@echo off",
+        "echo SW=%~1 ARG=%~2",
+        "exit /b 7"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "bat-switches-quoting-errorlevel" @(
+        "SET NOON",
+        "`"$switchBat`" /verbose `"arg 1`"",
+        "WRITE SYS`$OUTPUT `"RC=`" + F`$STRING(`$STATUS)"
+    ) 0 "SW=/verbose ARG=arg 1"
+    Assert-Procedure "bat-exact-errorlevel" @(
+        "SET NOON",
+        "`"$switchBat`" /verbose `"arg 1`"",
+        "WRITE SYS`$OUTPUT `"RC=`" + F`$STRING(`$STATUS)"
+    ) 0 "RC=7"
+
+    Assert-Procedure "subroutine-scoped-on-error-and-status" @(
+        "ON ERROR THEN GOTO CALLER_ERR",
+        "CALL WORKER",
+        "WRITE SYS`$OUTPUT `"AFTER_CALL=`" + F`$STRING(`$STATUS)",
+        "EXIT 0",
+        "CALLER_ERR:",
+        "WRITE SYS`$OUTPUT `"CALLER_HANDLER_HIT`"",
+        "EXIT 0",
+        "WORKER: SUBROUTINE",
+        "  ON ERROR THEN GOTO WORKER_ERR",
+        "  TYPE `"nonexistent_file_wcl_subtest.xyz`"",
+        "WORKER_ERR:",
+        "  WRITE SYS`$OUTPUT `"WORKER_HANDLER_HIT`"",
+        "  ENDSUBROUTINE 42",
+        "ENDSUBROUTINE"
+    ) 0 "WORKER_HANDLER_HIT[\s\S]*AFTER_CALL=42" "CALLER_HANDLER_HIT"
+
+    Assert-Procedure "submit-daily-dryrun" @(
+        "SUBMIT `"$childProcedure`" /DAILY /NAME=DLYJOB /DRYRUN"
+    ) 0 "schtasks /create.*/sc DAILY"
+    Assert-Procedure "submit-every-dryrun" @(
+        "SUBMIT `"$childProcedure`" /EVERY=30 /NAME=EVJOB /DRYRUN"
+    ) 0 "schtasks /create.*/sc MINUTE /mo 30"
+    Assert-Procedure "submit-parameters-dryrun" @(
+        "SUBMIT `"$childProcedure`" /PARAMETERS=(a,b) /DRYRUN"
+    ) 0 "DRYRUN: would submit immediate batch job"
+
+    $srcArgBat = Join-Path $fixtureRoot "source_args.bat"
+    [System.IO.File]::WriteAllLines($srcArgBat, @(
+        "@echo off",
+        "echo STDERR_NOISE 1>&2",
+        "set WCL_ARG_VAR=%~1",
+        "set WCL_TO_UNSET="
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "source-bat-args-and-unset" @(
+        "SOURCE `"$srcArgBat`" VAL_999",
+        "v = F`$TRNLNM(`"WCL_ARG_VAR`")",
+        "WRITE SYS`$OUTPUT `"ARGVAR=`" + v"
+    ) 0 "ARGVAR=VAL_999"
+
+    $srcFailBat = Join-Path $fixtureRoot "source_fail.bat"
+    [System.IO.File]::WriteAllLines($srcFailBat, @(
+        "@echo off",
+        "exit /b 5"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "source-bat-exact-exitcode" @(
+        "SET NOON",
+        "SOURCE `"$srcFailBat`"",
+        "WRITE SYS`$OUTPUT `"SRC_RC=`" + F`$STRING(`$STATUS)"
+    ) 0 "SRC_RC=5"
+
+    Assert-Procedure "submit-recurring-params-and-log-dryrun" @(
+        "SUBMIT `"$childProcedure`" /DAILY /PARAMETERS=(alpha,beta) /LOG_FILE=rec.log /NAME=RECPAR /DRYRUN"
+    ) 0 "alpha beta.*rec\.log"
+
+    Assert-Procedure "show-queue-persisted" @("SHOW QUEUE") 0 "WCL\`$BATCH"
+
+    # Discoverability aliases, .BAT metacharacter escaping, and mixed streaming PIPE
+    Assert-Procedure "show-disks-alias" @("SHOW DISKS") 0 "Device"
+    Assert-Procedure "show-storage-alias" @("SHOW STORAGE") 0 "Device"
+
+    $metaBat = Join-Path $fixtureRoot "meta_echo.bat"
+    [System.IO.File]::WriteAllLines($metaBat, @(
+        "@echo off",
+        "setlocal enabledelayedexpansion",
+        "set `"X=%~1`"",
+        "echo META=!X!"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "bat-escape-metachars" @(
+        "`"$metaBat`" a|echo INJECTED"
+    ) 0 "META=a\|echo" "INJECTED\r?\n"
+
+    Assert-Procedure "pipe-streaming-mixed" @(
+        "PIPE SHOW TIME | findstr 202"
+    ) 0 "202"
+    Assert-Procedure "pipe-streaming-mixed-3stage" @(
+        "PIPE SHOW TIME | findstr 202 | findstr 2026"
+    ) 0 "2026"
+
+    # User Module System (.wclmod script module + native DLL plugin)
+    Assert-Procedure "module-list-empty" @("MODULE LIST") 0 "Loaded WCL Modules"
+
+    $modDir = Join-Path $fixtureRoot "usermod"
+    New-Item -ItemType Directory -Path $modDir -Force | Out-Null
+    $modProc = Join-Path $modDir "greet.com"
+    [System.IO.File]::WriteAllLines($modProc, @(
+        '$ WRITE SYS$OUTPUT "GREET_MOD: Hi " + P1'
+    ), [System.Text.Encoding]::ASCII)
+    $modFile = Join-Path $modDir "greet.wclmod"
+    [System.IO.File]::WriteAllLines($modFile, @(
+        "name=GREETMOD",
+        "version=1.2",
+        "description=Sample script module",
+        "verb=MYGREET|greet.com|Greets someone by name"
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "module-script-lifecycle" @(
+        "MODULE LOAD `"$modFile`"",
+        "MYGREET Alice",
+        "MODULE INFO GREETMOD",
+        "MODULE UNLOAD GREETMOD"
+    ) 0 "GREET_MOD: Hi Alice[\s\S]*Sample script module[\s\S]*UNLOADED"
+
+    $dllPath = Join-Path $fixtureRoot "hello_mod.dll"
+    $exampleSrc = Join-Path $repoRoot "examples\hello_mod.c"
+    $incDir = Join-Path $repoRoot "src\include"
+    & $ClangPath -shared -I $incDir $exampleSrc -o $dllPath
+    Assert-True "compile hello_mod.dll" ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dllPath)) "failed to compile example DLL plugin"
+    Assert-Procedure "module-dll-lifecycle" @(
+        "MODULE LOAD `"$dllPath`"",
+        "HELLO WCL",
+        "MODULE INFO hello_mod",
+        "MODULE UNLOAD hello_mod"
+    ) 0 "HELLO_MOD: Hello, WCL![\s\S]*Native DLL[\s\S]*UNLOADED"
+
+    # Expanded Cloud & Container commands (standalone cloud.c + QualifierSpec)
+    Assert-Procedure "cloud-container-compose-dryrun" @("CONTAINER COMPOSE UP /DETACH /FILE=compose.yml /DRYRUN") 0 "compose -f compose\.yml up -d"
+    Assert-Procedure "cloud-container-build-flags-dryrun" @("CONTAINER BUILD /TAG=app:1 /PLATFORM=`"linux/amd64`" /TARGET=prod /NOCACHE /DRYRUN") 0 "--platform linux/amd64 --target prod --no-cache"
+    Assert-Procedure "cloud-container-network-json-dryrun" @("CONTAINER NETWORK LIST /JSON /DRYRUN") 0 "network ls --format"
+    Assert-Procedure "cloud-container-stats-dryrun" @("CONTAINER STATS /JSON /DRYRUN") 0 "stats --no-stream --format"
+    Assert-Procedure "cloud-kube-port-forward-dryrun" @("KUBE PORT_FORWARD `"pod/web`" 8080:80 /NAMESPACE=dev /DRYRUN") 0 "port-forward pod/web 8080:80 -n dev"
+    Assert-Procedure "cloud-kube-rollout-dryrun" @("KUBE ROLLOUT RESTART `"deployment/api`" /NAMESPACE=prod /CONTEXT=eks-prod /DRYRUN") 0 "rollout RESTART deployment/api --context eks-prod -n prod"
+    Assert-Procedure "cloud-kube-events-json-dryrun" @("KUBE EVENTS /JSON /DRYRUN") 0 "get events --sort-by=\.lastTimestamp -o json"
+    Assert-Procedure "cloud-kube-copy-dryrun" @("KUBE COPY `"pod/web:/tmp/a.log`" a.log /DRYRUN") 0 "cp pod/web:/tmp/a\.log a\.log"
+    Assert-Procedure "cloud-azure-storage-list-dryrun" @("AZURE STORAGE LIST /OUTPUT=tsv /DRYRUN") 0 "storage blob list --output tsv"
+    Assert-Procedure "cloud-azure-webapp-json-dryrun" @("AZURE WEBAPP list /GROUP=rg1 /JSON /DRYRUN") 0 "webapp list --resource-group rg1 --output json"
+    Assert-Procedure "cloud-azure-account-set-dryrun" @("AZURE ACCOUNT SET /SUBSCRIPTION=sub-123 /DRYRUN") 0 "account set --subscription sub-123"
+    Assert-Procedure "cloud-aws-login-profile-dryrun" @("AWS LOGIN /PROFILE=dev /DRYRUN") 0 "sso login --profile dev"
+    Assert-Procedure "cloud-aws-logs-dryrun" @("AWS LOGS `"/aws/lambda/fn`" /REGION=us-east-1 /DRYRUN") 0 "logs tail /aws/lambda/fn --region us-east-1"
+    Assert-Procedure "cloud-aws-secrets-json-dryrun" @("AWS SECRETS GET my-secret /JSON /DRYRUN") 0 "secretsmanager get-secret-value --secret-id my-secret --output json"
+    Assert-Procedure "cloud-aws-s3-sync-dryrun" @("AWS S3 SYNC localdir `"s3://bucket/dir`" /PROFILE=ops /DRYRUN") 0 "s3 sync localdir s3://bucket/dir --profile ops"
+
+    # Daily Driver Quick Wins (CLIPBOARD, WHICH, PUSHD/POPD/DIRS, TEE, WATCH, PACKAGE)
+    Assert-Procedure "daily-which-builtin" @("WHICH SHOW") 0 "WCL built-in/module command"
+    Assert-Procedure "daily-which-path" @("WHICH cmd") 0 "cmd\.exe"
+    Assert-Procedure "daily-pushd-popd-dirs" @(
+        "PUSHD `"$fixtureRoot`"",
+        "STACK",
+        "POPD"
+    ) 0 "0:.*fixtures"
+    $teeFile = Join-Path $fixtureRoot "tee_out.txt"
+    Assert-Procedure "daily-tee-pipe" @(
+        "PIPE SHOW TIME | TEE `"$teeFile`""
+    ) 0 "202"
+    Assert-True "tee wrote file" ((Get-Content -LiteralPath $teeFile -Raw) -match "202") "TEE output file missing timestamp"
+    Assert-Procedure "daily-watch-count" @("WATCH `"SHOW TIME`" /INTERVAL=1 /COUNT=1") 0 "Every 1s: SHOW TIME"
+    Assert-Procedure "daily-package-search-dryrun" @("PACKAGE SEARCH `"Git.Git`" /EXACT /SOURCE=winget /DRYRUN") 0 "search Git\.Git --exact --source winget"
+    Assert-Procedure "daily-clipboard-set-get" @(
+        "CLIPBOARD SET WCL_CLIP_TEST_42",
+        "CLIPBOARD GET"
+    ) 0 "WCL_CLIP_TEST_42"
+
+    # New F$ lexical functions (39 total)
+    Assert-Procedure "lexical-fmatch-wild" @(
+        "a = F`$MATCH_WILD(`"report.log`", `"*.log`")",
+        "b = F`$MATCH_WILD(`"report.txt`", `"*.log`")",
+        "WRITE SYS`$OUTPUT a + `",`" + b"
+    ) 0 "TRUE,FALSE"
+    Assert-Procedure "lexical-fexists" @(
+        "WRITE SYS`$OUTPUT F`$EXISTS(`"$sourceFilePath`") + `",`" + F`$EXISTS(`"Z:\no_such_file_xyz.bin`")"
+    ) 0 "TRUE,FALSE"
+    Assert-Procedure "lexical-fdevice" @(
+        "WRITE SYS`$OUTPUT F`$DEVICE(`"FIXED`")"
+    ) 0 "C:\\"
+    Assert-Procedure "lexical-fpid" @(
+        "WRITE SYS`$OUTPUT `"CNT=`" + F`$PID(`"COUNT`")"
+    ) 0 "CNT=[1-9]"
+    Assert-Procedure "lexical-fdelta-time" @(
+        "d = F`$DELTA_TIME(`"08:00:00`", `"09:30:15`")",
+        "WRITE SYS`$OUTPUT d"
+    ) 0 "01:30:15"
+    Assert-Procedure "lexical-fclipboard" @(
+        "CLIPBOARD SET LEX_CLIP_99",
+        "WRITE SYS`$OUTPUT F`$CLIPBOARD()"
+    ) 0 "LEX_CLIP_99"
+
+    # Quick wins batch 2: CLEAR/CLS, BENCH, TREE, PORT, UUID, HASH
+    Assert-Procedure "daily-clear" @("CLEAR") 0
+    Assert-Procedure "daily-cls" @("CLS") 0
+    Assert-Procedure "daily-bench" @("BENCH `"SHOW TIME`"") 0 "BENCH-I-ELAPSED"
+    Assert-Procedure "daily-tree" @("TREE `"$fixtureRoot`" /DEPTH=1 /SIZE") 0 "fixtures"
+    Assert-Procedure "daily-port-list" @("PORT LIST") 0 "Port"
+    Assert-Procedure "daily-uuid" @("UUID") 0 "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    $hashFile = Join-Path $fixtureRoot "hash_me.txt"
+    [System.IO.File]::WriteAllText($hashFile, "hello", [System.Text.Encoding]::ASCII)
+    Assert-Procedure "daily-hash-verify" @(
+        "HASH `"$hashFile`" /ALG=SHA256 /VERIFY=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    ) 0 "HASH-S-VERIFIED"
+
+    # Quick wins batch 3: WC, HEAD, TAIL, ENV, UPTIME, SLEEP
+    $linesFile = Join-Path $fixtureRoot "lines.txt"
+    [System.IO.File]::WriteAllLines($linesFile, @("one two", "three", "four five six"), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "daily-wc" @("WC `"$linesFile`"") 0 "3\s+6\s+"
+    Assert-Procedure "daily-head" @("HEAD `"$linesFile`" /LINES=1") 0 "one two" "four five"
+    Assert-Procedure "daily-tail" @("TAIL `"$linesFile`" /LINES=1") 0 "four five six" "one two"
+    Assert-Procedure "daily-env-set-get" @(
+        "ENV SET WCL_TEST_ENV HELLO_ENV",
+        "ENV GET WCL_TEST_ENV",
+        "ENV DELETE WCL_TEST_ENV"
+    ) 0 "HELLO_ENV"
+    Assert-Procedure "daily-uptime" @("UPTIME") 0 "System uptime:"
+    Assert-Procedure "daily-sleep" @("SLEEP 0.05") 0
+
+    # Quick wins batch 4: SERVICE, WHOAMI, TOUCH, ECHO (with 256-slot registry)
+    Assert-Procedure "daily-service-status" @("SERVICE STATUS Spooler") 0 "Spooler:"
+    Assert-Procedure "daily-whoami-full" @("WHOAMI /FULL") 0 "Elevation:"
+    $touchFile = Join-Path $fixtureRoot "touched.tmp"
+    Assert-Procedure "daily-touch" @("TOUCH `"$touchFile`"") 0
+    Assert-True "touch created file" (Test-Path -LiteralPath $touchFile) "TOUCH did not create file"
+    Assert-Procedure "daily-echo-pipe" @("PIPE ECHO WCL_ECHO_OK | findstr WCL_ECHO_OK") 0 "WCL_ECHO_OK"
+
+    # SHOW alias commands (ENVIRONMENT, SERVICES, PORTS, MODULES, UPTIME, VERSION)
+    Assert-Procedure "show-environment" @("SHOW ENVIRONMENT") 0 "PATH="
+    Assert-Procedure "show-services" @("SHOW SERVICES") 0 "Spooler"
+    Assert-Procedure "show-ports" @("SHOW PORTS") 0 "Port"
+    Assert-Procedure "show-modules" @("SHOW MODULES") 0 "Loaded WCL Modules"
+    Assert-Procedure "show-uptime" @("SHOW UPTIME") 0 "System uptime:"
+    Assert-Procedure "show-version" @("SHOW VERSION") 0 "WCL Version: 9\.5-2026"
+
+    # SET ENVIRONMENT & SET CONTROL
+    Assert-Procedure "set-environment" @(
+        "SET ENVIRONMENT WCL_SE_VAR SE_OK_77",
+        "ENV GET WCL_SE_VAR"
+    ) 0 "SE_OK_77"
+    Assert-Procedure "set-control-toggle" @(
+        "SET NOCONTROL",
+        "SET CONTROL"
+    ) 0 "disabled[\s\S]*enabled"
+
+    # VMS bracket path & VMS-to-UNC (DECnet node::share:[dir]file) translation
+    $vmsSub = Join-Path $fixtureRoot "vmsdir\sub"
+    New-Item -ItemType Directory -Path $vmsSub -Force | Out-Null
+    $vmsFile = Join-Path $vmsSub "hello.txt"
+    [System.IO.File]::WriteAllText($vmsFile, "VMS_PATH_OK`r`n", [System.Text.Encoding]::ASCII)
+    Assert-Procedure "vms-bracket-relative-subdir" @(
+        "SET DEFAULT `"$fixtureRoot`"",
+        "TYPE [.vmsdir.sub]hello.txt"
+    ) 0 "VMS_PATH_OK"
+    Assert-Procedure "vms-bracket-parent" @(
+        "SET DEFAULT `"$vmsSub`"",
+        "TYPE [-]hello.txt"
+    ) 1 "OPENIN|FNF"
+    Assert-Procedure "vms-decnet-to-unc-parse" @(
+        "WRITE SYS`$OUTPUT F`$PARSE(`"SRV::SHARE:[DIR.SUB]FILE.TXT`", `"DEVICE`")"
+    ) 0 "\\\\SRV\\SHARE"
+    Assert-Procedure "vms-to-unix-parse" @(
+        "WRITE SYS`$OUTPUT F`$PARSE(`"SRV::SHARE:[DIR.SUB]FILE.TXT`", `"UNIX`")"
+    ) 0 "//SRV/SHARE/DIR/SUB/FILE\.TXT"
+    Assert-Procedure "win-to-wsl-parse" @(
+        "WRITE SYS`$OUTPUT F`$PARSE(`"C:\Projects\app.c`", `"WSL`")"
+    ) 0 "/mnt/c/Projects/app\.c"
+    Assert-Procedure "unquoted-unix-path-arg" @(
+        "ECHO /tmp/foo.txt"
+    ) 0 "/tmp/foo\.txt"
+
+    # WSL integration (command, SHOW WSL, bidirectional path translation, wsl://)
+    Assert-Procedure "wsl-list-dryrun" @("WSL LIST /DRYRUN") 0 "--list --verbose"
+    Assert-Procedure "wsl-run-dryrun" @("WSL RUN `"uname -a`" /DISTRO=Ubuntu /USER=dev /DRYRUN") 0 "-d Ubuntu -u dev -- sh -c `"uname -a`""
+    Assert-Procedure "wsl-shutdown-dryrun" @("WSL SHUTDOWN /DRYRUN") 0 "--shutdown"
+    Assert-Procedure "wsl-to-win-parse" @(
+        "WRITE SYS`$OUTPUT F`$PARSE(`"/mnt/c/Projects/app.c`", `"WINDOWS`")"
+    ) 0 "C:\\Projects\\app\.c"
+    Assert-Procedure "wsl-uri-to-unc-parse" @(
+        "WRITE SYS`$OUTPUT F`$PARSE(`"wsl://Ubuntu/home/dev/app.c`", `"DEVICE`")"
+    ) 0 "\\\\wsl\.localhost\\Ubuntu"
+
+    # Native Win32 TRACE & WATCHFILE built-ins
+    Assert-Procedure "trace-debug-native" @(
+        "TRACE /DEBUG `"cmd.exe /c exit 0`""
+    ) 0 "CREATE_PROCESS[\s\S]*LOAD_DLL[\s\S]*EXIT_PROCESS"
+    Assert-Procedure "trace-process-delta" @(
+        "TRACE $PID /INTERVAL=100 /COUNT=1"
+    ) 0 "RdOps"
+    Assert-Procedure "watchfile-duration" @(
+        "WATCHFILE `"$fixtureRoot`" /DURATION=1"
+    ) 0 "WATCH-I-DONE"
+
+    # Native .WCL script extension (direct execution without @, and with @)
+    $wclScript = Join-Path $fixtureRoot "sample.wcl"
+    [System.IO.File]::WriteAllLines($wclScript, @(
+        '$! sample .wcl script',
+        '$ WRITE SYS$OUTPUT "WCL_EXT_OK:" + P1'
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "wcl-ext-direct" @("`"$wclScript`" HELLO") 0 "WCL_EXT_OK:HELLO"
+    Assert-Procedure "wcl-ext-at" @("@`"$wclScript`" WORLD") 0 "WCL_EXT_OK:WORLD"
+
+    # WHICH aliases (WHERE / WHENCE) and FILEINFO (stat-style built-in)
+    Assert-Procedure "where-alias-builtin" @("WHERE DIRECTORY") 0 "DIRECTORY.*built-in"
+    Assert-Procedure "whence-alias-builtin" @("WHENCE FILEINFO") 0 "FILEINFO.*built-in"
+    Assert-Procedure "fileinfo-file" @("FILEINFO `"$wclScript`"") 0 "Type:\s+file[\s\S]*Size:\s+\d+ bytes[\s\S]*KB \| .* MB \| .* GB[\s\S]*Attributes:[\s\S]*File ID:[\s\S]*Modified:"
+    Assert-Procedure "fileinfo-json" @("FILEINFO `"$wclScript`" /JSON") 0 '"type":"file"[\s\S]*"size":\d+,"size_kb":[\d.]+,"size_mb":[\d.]+,"size_gb":[\d.]+[\s\S]*"file_id":"0x'
+    Assert-Procedure "fileinfo-dir" @("FILEINFO `"$fixtureRoot`"") 0 "Type:\s+directory"
+    Assert-Procedure "fileinfo-missing" @("FILEINFO `"$fixtureRoot\does_not_exist.bin`"") 1 "NOTFOUND"
+
+    # SHOW LOCATION and PWD alias
+    Assert-Procedure "show-location" @(
+        "SET DEFAULT `"$fixtureRoot`"",
+        "SHOW LOCATION"
+    ) 0 ([regex]::Escape($fixtureRoot))
+    Assert-Procedure "pwd-alias" @(
+        "SET DEFAULT `"$fixtureRoot`"",
+        "PWD"
+    ) 0 ([regex]::Escape($fixtureRoot))
+    Assert-Procedure "set-location-alias" @(
+        "SET LOCATION `"$fixtureRoot`"",
+        "SHOW LOCATION"
+    ) 0 ([regex]::Escape($fixtureRoot))
+    Assert-Procedure "cd-alias" @(
+        "CD `"$fixtureRoot`"",
+        "CD"
+    ) 0 ([regex]::Escape($fixtureRoot))
+
+    # Unquoted schemeless URLs for CURL / WGET (slashes in host/path must not be parsed as qualifiers)
+    Assert-Procedure "curl-unquoted-url-dryrun" @(
+        "CURL ascii.live/earth /DRYRUN"
+    ) 0 "ascii\.live/earth"
+    Assert-Procedure "curl-unquoted-url-with-qual-dryrun" @(
+        "CURL ascii.live/earth /SILENT /FOLLOW /DRYRUN"
+    ) 0 "-sS.*-L.*ascii\.live/earth|-L.*-sS.*ascii\.live/earth"
+    Assert-Procedure "wget-unquoted-url-dryrun" @(
+        "WGET example.com/files/test.zip /DRYRUN"
+    ) 0 "example\.com/files/test\.zip"
+
+    # Deep TREE regression test (used to stack-overflow at depth ~14)
+    $deepDir = Join-Path $fixtureRoot "deeptree"
+    for ($d = 1; $d -le 20; $d++) { $deepDir = Join-Path $deepDir "d$d" }
+    New-Item -ItemType Directory -Path $deepDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $deepDir "leaf.txt"), "ok", [System.Text.Encoding]::ASCII)
+    Assert-Procedure "tree-deep-no-stack-overflow" @(
+        "TREE `"$(Join-Path $fixtureRoot 'deeptree')`""
+    ) 0 "leaf\.txt"
+
+    # Piping fixes: adjacent built-ins (no deadlock) and .bat stage resolution
+    $batPipe = Join-Path $fixtureRoot "pipe_upper.bat"
+    [System.IO.File]::WriteAllLines($batPipe, @(
+        '@echo off',
+        'findstr /i "ALPHA"'
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "pipe-adjacent-builtins" @(
+        "PIPE ECHO ALPHA BETA | WC"
+    ) 0 "\s+1\s+2\s+"
+    Assert-Procedure "pipe-bat-stage" @(
+        "PIPE ECHO ALPHA_BAT_OK | `"$batPipe`""
+    ) 0 "ALPHA_BAT_OK"
+
+    # Structured WHILE / ENDWHILE loops
+    Assert-Procedure "proc-while-endwhile" @(
+        '$ I = 0',
+        '$ SUM = 0',
+        '$ WHILE I .LT. 5',
+        '$   SUM = &SUM + &I',
+        '$   I = &I + 1',
+        '$ ENDWHILE',
+        '$ WRITE SYS$OUTPUT "SUM=" + F$STRING(SUM)'
+    ) 0 "SUM=10"
+    Assert-Procedure "proc-while-false-skip" @(
+        '$ I = 10',
+        '$ WHILE I .LT. 5',
+        '$   WRITE SYS$OUTPUT "SHOULD_NOT_RUN"',
+        '$ ENDWHILE',
+        '$ WRITE SYS$OUTPUT "SKIPPED_OK"'
+    ) 0 "SKIPPED_OK" "SHOULD_NOT_RUN"
+    Assert-Procedure "proc-while-nested" @(
+        '$ A = 0',
+        '$ TOTAL = 0',
+        '$ WHILE A .LT. 3',
+        '$   B = 0',
+        '$   WHILE B .LT. 2',
+        '$     TOTAL = &TOTAL + 1',
+        '$     B = &B + 1',
+        '$   ENDWHILE',
+        '$   A = &A + 1',
+        '$ ENDWHILE',
+        '$ WRITE SYS$OUTPUT "TOTAL=" + F$STRING(TOTAL)'
+    ) 0 "TOTAL=6"
+    Assert-Procedure "proc-while-unterminated" @(
+        '$ I = 0',
+        '$ WHILE I .LT. 1',
+        '$   I = I + 1'
+    ) 1 "PROCSYNTAX"
+
+    # BREAK inside WHILE and FOREACH / ENDFOREACH
+    Assert-Procedure "proc-while-break" @(
+        '$ I = 0',
+        '$ WHILE I .LT. 10',
+        '$   IF I .EQ. 3 THEN',
+        '$     BREAK',
+        '$   ENDIF',
+        '$   I = &I + 1',
+        '$ ENDWHILE',
+        '$ WRITE SYS$OUTPUT "BROKE_AT=" + F$STRING(I)'
+    ) 0 "BROKE_AT=3"
+    Assert-Procedure "proc-foreach-endforeach" @(
+        '$ OUT = ""',
+        '$ FOREACH ITEM IN alpha beta gamma',
+        '$   OUT = "&OUT&ITEM,"',
+        '$ ENDFOREACH',
+        '$ WRITE SYS$OUTPUT OUT'
+    ) 0 "alpha,beta,gamma,"
+    Assert-Procedure "pipe-18-stages" @(
+        "PIPE ECHO STAGE18_OK" + (" | findstr STAGE18" * 17)
+    ) 0 "STAGE18_OK"
+
+    # .bat/.cmd fixes: dotted directory PATHEXT lookup and SOURCE stderr visibility on failure
+    $dotDir = Join-Path $fixtureRoot "v1.2"
+    New-Item -ItemType Directory -Path $dotDir -Force | Out-Null
+    [System.IO.File]::WriteAllLines((Join-Path $dotDir "dotrun.cmd"), @(
+        '@echo off',
+        'echo DOT_PATHEXT_OK'
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "bat-dotted-dir-pathext" @(
+        "SET DEFAULT `"$fixtureRoot`"",
+        "v1.2\dotrun"
+    ) 0 "DOT_PATHEXT_OK"
+
+    $failBat = Join-Path $fixtureRoot "fail_source.bat"
+    [System.IO.File]::WriteAllLines($failBat, @(
+        '@echo off',
+        'echo SOURCE_ERR_DETAIL 1>&2',
+        'exit /b 7'
+    ), [System.Text.Encoding]::ASCII)
+    Assert-Procedure "source-stderr-on-fail" @(
+        "SOURCE `"$failBat`""
+    ) 7 "SOURCE_ERR_DETAIL"
 
     Write-Host ""
     Write-Host "Regression results: $script:passed passed; $script:failed failed."

@@ -10,6 +10,7 @@ bool GetNetworkAdapterName(const IP_ADAPTER_ADDRESSES *adapter, char *name, size
 bool PrintNetworkAddress(FILE *output, const SOCKADDR *address, bool *printed);
 bool PrintNetworkAdapterAddresses(FILE *output, const IP_ADAPTER_ADDRESSES *adapter, bool full);
 int ShowNetworkStatus(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int ShowLicenseStatus(ExecutionContext *ctx, const ShowOptionDefinition *option, int argc, char **argv, QualifierList *quals);
 bool ShowServiceState(const char *service_name, char *state, size_t capacity);
 int ShowCmd_ExecuteCore(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 int ShowCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
