@@ -1592,3 +1592,358 @@ int SysInfo_SetUser(ExecutionContext *ctx, int argc, char **argv, QualifierList 
     printf("%%SET-S-USER, Local user '%s' %s\n", username, is_enable ? "enabled" : "disabled");
     return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * 34. SHOW TEMP (Temp directory & Windows known folders via SHGetKnownFolderPath)
+ * ------------------------------------------------------------------------- */
+int SysInfo_ShowTemp(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)ctx; (void)argc; (void)argv; (void)quals;
+    char temp_path[MAX_PATH] = "";
+    char env_temp[MAX_PATH] = "";
+    char env_tmp[MAX_PATH] = "";
+    GetTempPathA((DWORD)sizeof(temp_path), temp_path);
+    GetEnvironmentVariableA("TEMP", env_temp, (DWORD)sizeof(env_temp));
+    GetEnvironmentVariableA("TMP", env_tmp, (DWORD)sizeof(env_tmp));
+
+    printf("\nTemp & Special Folders (pure Win32):\n\n");
+    printf("  %-18s %s\n", "Active Temp Path:", temp_path[0] ? temp_path : "<none>");
+    if (env_temp[0]) printf("  %-18s %s\n", "TEMP env:", env_temp);
+    if (env_tmp[0])  printf("  %-18s %s\n", "TMP env:", env_tmp);
+
+    if (temp_path[0]) {
+        ULARGE_INTEGER free_avail, total_bytes, total_free;
+        if (GetDiskFreeSpaceExA(temp_path, &free_avail, &total_bytes, &total_free)) {
+            double free_gb = (double)free_avail.QuadPart / (1024.0 * 1024.0 * 1024.0);
+            double total_gb = (double)total_bytes.QuadPart / (1024.0 * 1024.0 * 1024.0);
+            printf("  %-18s %.2f GB free / %.2f GB total\n", "Temp Volume:", free_gb, total_gb);
+        }
+    }
+
+    printf("\n  Known Folders:\n");
+    typedef struct FolderEntry { const char *label; const KNOWNFOLDERID *id; } FolderEntry;
+    const FolderEntry folders[] = {
+        { "Profile",      &FOLDERID_Profile },
+        { "Desktop",      &FOLDERID_Desktop },
+        { "Documents",    &FOLDERID_Documents },
+        { "Downloads",    &FOLDERID_Downloads },
+        { "AppData",      &FOLDERID_RoamingAppData },
+        { "LocalAppData", &FOLDERID_LocalAppData },
+        { "ProgramData",  &FOLDERID_ProgramData },
+        { "Startup",      &FOLDERID_Startup }
+    };
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); ++i) {
+        PWSTR wpath = NULL;
+        if (SUCCEEDED(SHGetKnownFolderPath(folders[i].id, 0, NULL, &wpath)) && wpath) {
+            char path[MAX_PATH] = "";
+            WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, (int)sizeof(path), NULL, NULL);
+            printf("  %-18s %s\n", folders[i].label, path);
+            CoTaskMemFree(wpath);
+        }
+    }
+    printf("\n");
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 35. SHOW TPM (via dynamic tbs.dll -> Tbsi_GetDeviceInfo)
+ * ------------------------------------------------------------------------- */
+typedef struct WclTpmDeviceInfo {
+    UINT32 structVersion;
+    UINT32 tpmVersion;
+    UINT32 tpmInterfaceType;
+    UINT32 tpmImpRevision;
+} WclTpmDeviceInfo;
+
+typedef UINT32 (WINAPI *PFN_Tbsi_GetDeviceInfo)(UINT32 size, PVOID info);
+
+int SysInfo_ShowTpm(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)argc; (void)argv; (void)quals;
+    HMODULE hTbs = LoadLibraryA("tbs.dll");
+    if (!hTbs) {
+        SI_PrintErr(ctx, "NOTBS", "Unable to load tbs.dll (error %lu)", (unsigned long)GetLastError());
+        return 1;
+    }
+    PFN_Tbsi_GetDeviceInfo pGetInfo = (PFN_Tbsi_GetDeviceInfo)GetProcAddress(hTbs, "Tbsi_GetDeviceInfo");
+    if (!pGetInfo) {
+        FreeLibrary(hTbs);
+        SI_PrintErr(ctx, "NOTBS", "Tbsi_GetDeviceInfo not available on this Windows version");
+        return 1;
+    }
+
+    WclTpmDeviceInfo info;
+    ZeroMemory(&info, sizeof(info));
+    UINT32 rc = pGetInfo((UINT32)sizeof(info), &info);
+    FreeLibrary(hTbs);
+
+    printf("\nTrusted Platform Module (TPM) Status:\n\n");
+    if (rc == 0x8028400FU) { /* TBS_E_TPM_NOT_FOUND */
+        printf("  TPM Present:       NO (not detected)\n\n");
+        return 0;
+    }
+    if (rc != 0) {
+        printf("  TPM Query Status:  Error 0x%08lX (run elevated or check BIOS)\n\n", (unsigned long)rc);
+        return 0;
+    }
+
+    const char *ver = (info.tpmVersion == 1) ? "1.2" :
+                      (info.tpmVersion == 2) ? "2.0" : "Unknown";
+    const char *iface = (info.tpmInterfaceType == 1) ? "MMIO (TIS)" :
+                        (info.tpmInterfaceType == 2) ? "I2C" :
+                        (info.tpmInterfaceType == 3) ? "CRB" : "Unknown";
+    printf("  TPM Present:       YES\n");
+    printf("  Spec Version:      %s (raw %lu)\n", ver, (unsigned long)info.tpmVersion);
+    printf("  Interface Type:    %s (raw %lu)\n", iface, (unsigned long)info.tpmInterfaceType);
+    printf("  Impl Revision:     0x%08lX\n\n", (unsigned long)info.tpmImpRevision);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 36. SHOW SMB (active SMB sessions & open shared files via NetSessionEnum/NetFileEnum)
+ * ------------------------------------------------------------------------- */
+int SysInfo_ShowSmb(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)ctx; (void)argc; (void)argv; (void)quals;
+    printf("\nSMB Sessions & Open Shared Files:\n\n");
+
+    PSESSION_INFO_10 sess = NULL;
+    DWORD read = 0, total = 0, resume = 0;
+    NET_API_STATUS rc = NetSessionEnum(NULL, NULL, NULL, 10, (LPBYTE*)&sess, MAX_PREFERRED_LENGTH, &read, &total, &resume);
+    printf("  Active Sessions:\n");
+    if (rc == NERR_Success) {
+        if (read == 0) {
+            printf("    (none)\n");
+        } else {
+            printf("    %-24s %-20s %-10s %s\n", "Client", "User", "Active(s)", "Idle(s)");
+            printf("    %-24s %-20s %-10s %s\n", "------", "----", "---------", "-------");
+            for (DWORD i = 0; i < read; ++i) {
+                char client[128] = "", user[128] = "";
+                if (sess[i].sesi10_cname)
+                    WideCharToMultiByte(CP_ACP, 0, sess[i].sesi10_cname, -1, client, (int)sizeof(client), NULL, NULL);
+                if (sess[i].sesi10_username)
+                    WideCharToMultiByte(CP_ACP, 0, sess[i].sesi10_username, -1, user, (int)sizeof(user), NULL, NULL);
+                printf("    %-24.24s %-20.20s %-10lu %lu\n", client, user,
+                    (unsigned long)sess[i].sesi10_time, (unsigned long)sess[i].sesi10_idle_time);
+            }
+        }
+        if (sess) NetApiBufferFree(sess);
+    } else if (rc == ERROR_ACCESS_DENIED) {
+        printf("    Access denied (run elevated to view SMB sessions)\n");
+    } else {
+        printf("    Unable to query SMB sessions (error %lu)\n", (unsigned long)rc);
+    }
+
+    PFILE_INFO_3 files = NULL;
+    DWORD_PTR file_resume = 0;
+    read = 0; total = 0;
+    rc = NetFileEnum(NULL, NULL, NULL, 3, (LPBYTE*)&files, MAX_PREFERRED_LENGTH, &read, &total, &file_resume);
+    printf("\n  Open Shared Files:\n");
+    if (rc == NERR_Success) {
+        if (read == 0) {
+            printf("    (none)\n");
+        } else {
+            printf("    %-8s %-20s %-6s %s\n", "ID", "User", "Locks", "Path");
+            printf("    %-8s %-20s %-6s %s\n", "--", "----", "-----", "----");
+            for (DWORD i = 0; i < read; ++i) {
+                char user[128] = "", path[MAX_PATH] = "";
+                if (files[i].fi3_username)
+                    WideCharToMultiByte(CP_ACP, 0, files[i].fi3_username, -1, user, (int)sizeof(user), NULL, NULL);
+                if (files[i].fi3_pathname)
+                    WideCharToMultiByte(CP_ACP, 0, files[i].fi3_pathname, -1, path, (int)sizeof(path), NULL, NULL);
+                printf("    %-8lu %-20.20s %-6lu %s\n",
+                    (unsigned long)files[i].fi3_id, user, (unsigned long)files[i].fi3_num_locks, path);
+            }
+        }
+        if (files) NetApiBufferFree(files);
+    } else if (rc == ERROR_ACCESS_DENIED) {
+        printf("    Access denied (run elevated to view open SMB files)\n");
+    } else {
+        printf("    Unable to query open SMB files (error %lu)\n", (unsigned long)rc);
+    }
+    printf("\n");
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 37. SHOW SECUREBOOT (UEFI Secure Boot status via Registry + GetFirmwareType)
+ * ------------------------------------------------------------------------- */
+typedef BOOL (WINAPI *PFN_GetFirmwareType)(PFIRMWARE_TYPE type);
+
+int SysInfo_ShowSecureBoot(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    (void)ctx; (void)argc; (void)argv; (void)quals;
+    printf("\nFirmware & Secure Boot Status:\n\n");
+
+    const char *fw_str = "Unknown";
+    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    if (hK32) {
+        PFN_GetFirmwareType pFw = (PFN_GetFirmwareType)GetProcAddress(hK32, "GetFirmwareType");
+        FIRMWARE_TYPE ft = FirmwareTypeUnknown;
+        if (pFw && pFw(&ft)) {
+            if (ft == FirmwareTypeUefi) fw_str = "UEFI";
+            else if (ft == FirmwareTypeBios) fw_str = "Legacy BIOS";
+        }
+    }
+    printf("  Firmware Type:     %s\n", fw_str);
+
+    DWORD enabled = 0;
+    DWORD size = sizeof(enabled);
+    LONG rc = RegGetValueA(HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+        "UEFISecureBootEnabled", RRF_RT_REG_DWORD, NULL, &enabled, &size);
+    if (rc == ERROR_SUCCESS) {
+        printf("  Secure Boot:       %s\n\n", enabled ? "ENABLED" : "DISABLED");
+    } else if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
+        printf("  Secure Boot:       NOT SUPPORTED (key not present)\n\n");
+    } else {
+        printf("  Secure Boot:       Unable to query (error %ld)\n\n", rc);
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 38. SET SERVICES <name> <START|STOP|AUTO|MANUAL|DISABLED> [/DRYRUN] [/CONFIRM]
+ * ------------------------------------------------------------------------- */
+int SysInfo_SetServices(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    if (argc < 4) {
+        SI_PrintErr(ctx, "INSFARG", "Usage: SET SERVICES <name> <START|STOP|AUTO|MANUAL|DISABLED> [/DRYRUN] [/CONFIRM]");
+        return 1;
+    }
+    const char *svc_name = argv[2];
+    const char *action = argv[3];
+
+    bool do_start = MatchesPrefix(action, "START");
+    bool do_stop = MatchesPrefix(action, "STOP");
+    bool do_auto = MatchesPrefix(action, "AUTO");
+    bool do_manual = MatchesPrefix(action, "MANUAL") || MatchesPrefix(action, "DEMAND");
+    bool do_disabled = MatchesPrefix(action, "DISABLED");
+
+    if (!do_start && !do_stop && !do_auto && !do_manual && !do_disabled) {
+        SI_PrintErr(ctx, "INVACT", "Expected START, STOP, AUTO, MANUAL, or DISABLED, got '%s'", action);
+        return 1;
+    }
+
+    const char *label = do_start ? "START" : do_stop ? "STOP" :
+                        do_auto ? "AUTO" : do_manual ? "MANUAL" : "DISABLED";
+    char desc[256];
+    snprintf(desc, sizeof(desc), "%s service '%s'", label, svc_name);
+    if (quals && quals->HasQualifier(quals, "DRYRUN")) { ReportDryRun(ctx, "set services", desc); return 0; }
+    if (!SI_ConfirmAction(ctx, quals, desc)) return 0;
+
+    DWORD access = (do_start ? SERVICE_START : 0) |
+                   (do_stop ? SERVICE_STOP : 0) |
+                   ((do_auto || do_manual || do_disabled) ? SERVICE_CHANGE_CONFIG : 0) |
+                   SERVICE_QUERY_STATUS;
+
+    SC_HANDLE hScm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!hScm) {
+        SI_PrintErr(ctx, "SCMFAIL", "Unable to open Service Control Manager (error %lu; run elevated?)",
+            (unsigned long)GetLastError());
+        return 1;
+    }
+    SC_HANDLE hSvc = OpenServiceA(hScm, svc_name, access);
+    if (!hSvc) {
+        DWORD err = GetLastError();
+        CloseServiceHandle(hScm);
+        SI_PrintErr(ctx, "SVCFAIL", "Unable to open service '%s' (error %lu; run elevated?)",
+            svc_name, (unsigned long)err);
+        return 1;
+    }
+
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    if (do_start) {
+        ok = StartServiceA(hSvc, 0, NULL);
+        if (!ok) err = GetLastError();
+    } else if (do_stop) {
+        SERVICE_STATUS st;
+        ok = ControlService(hSvc, SERVICE_CONTROL_STOP, &st);
+        if (!ok) err = GetLastError();
+    } else {
+        DWORD start_type = do_auto ? SERVICE_AUTO_START :
+                           do_manual ? SERVICE_DEMAND_START : SERVICE_DISABLED;
+        ok = ChangeServiceConfigA(hSvc, SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (!ok) err = GetLastError();
+    }
+
+    CloseServiceHandle(hSvc);
+    CloseServiceHandle(hScm);
+
+    if (!ok) {
+        SI_PrintErr(ctx, "SVCFAIL", "Failed to set service '%s' to %s (error %lu)",
+            svc_name, label, (unsigned long)err);
+        return 1;
+    }
+    printf("%%SET-S-SERVICES, Service '%s' -> %s\n", svc_name, label);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 39. SET PROXY <host:port|url|OFF> [/BYPASS=list] [/DRYRUN] [/CONFIRM]
+ * ------------------------------------------------------------------------- */
+typedef BOOL (WINAPI *PFN_InternetSetOptionA)(LPVOID hInternet, DWORD option, LPVOID buf, DWORD len);
+
+int SysInfo_SetProxy(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
+    if (argc < 3) {
+        SI_PrintErr(ctx, "INSFARG", "Usage: SET PROXY <host:port|OFF> [/BYPASS=list] [/DRYRUN] [/CONFIRM]");
+        return 1;
+    }
+    const char *target = argv[2];
+    bool disable = (_stricmp(target, "OFF") == 0 ||
+                    _stricmp(target, "DISABLE") == 0 ||
+                    _stricmp(target, "NONE") == 0);
+    const char *bypass = quals ? GetQualifierValueByPrefix(quals, "BYPASS") : NULL;
+
+    char desc[512];
+    if (disable) {
+        snprintf(desc, sizeof(desc), "disable WinINET system proxy");
+    } else if (bypass && bypass[0]) {
+        snprintf(desc, sizeof(desc), "enable WinINET proxy '%s' (bypass: %s)", target, bypass);
+    } else {
+        snprintf(desc, sizeof(desc), "enable WinINET proxy '%s'", target);
+    }
+    if (quals && quals->HasQualifier(quals, "DRYRUN")) { ReportDryRun(ctx, "set proxy", desc); return 0; }
+    if (!SI_ConfirmAction(ctx, quals, desc)) return 0;
+
+    HKEY hKey = NULL;
+    LONG rc = RegCreateKeyExA(HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &hKey, NULL);
+    if (rc != ERROR_SUCCESS || !hKey) {
+        SI_PrintErr(ctx, "REGFAIL", "Unable to open Internet Settings key (error %ld)", rc);
+        return 1;
+    }
+
+    DWORD enable = disable ? 0 : 1;
+    rc = RegSetValueExA(hKey, "ProxyEnable", 0, REG_DWORD, (const BYTE*)&enable, sizeof(enable));
+    if (rc == ERROR_SUCCESS && !disable) {
+        rc = RegSetValueExA(hKey, "ProxyServer", 0, REG_SZ,
+            (const BYTE*)target, (DWORD)(strlen(target) + 1));
+    }
+    if (rc == ERROR_SUCCESS && bypass && bypass[0]) {
+        rc = RegSetValueExA(hKey, "ProxyOverride", 0, REG_SZ,
+            (const BYTE*)bypass, (DWORD)(strlen(bypass) + 1));
+    }
+    RegCloseKey(hKey);
+
+    if (rc != ERROR_SUCCESS) {
+        SI_PrintErr(ctx, "REGFAIL", "Unable to write proxy settings (error %ld)", rc);
+        return 1;
+    }
+
+    /* Notify WinINET / browsers of the setting change (INTERNET_OPTION_SETTINGS_CHANGED=39, REFRESH=37) */
+    HMODULE hWininet = LoadLibraryA("wininet.dll");
+    if (hWininet) {
+        PFN_InternetSetOptionA pOpt = (PFN_InternetSetOptionA)GetProcAddress(hWininet, "InternetSetOptionA");
+        if (pOpt) {
+            pOpt(NULL, 39, NULL, 0);
+            pOpt(NULL, 37, NULL, 0);
+        }
+        FreeLibrary(hWininet);
+    }
+
+    if (disable) {
+        printf("%%SET-S-PROXY, System proxy disabled\n");
+    } else {
+        printf("%%SET-S-PROXY, System proxy set to %s\n", target);
+    }
+    return 0;
+}

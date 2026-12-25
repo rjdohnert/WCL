@@ -97,7 +97,11 @@ static const ShowOptionDefinition show_options[] = {
     { "WIFI", "OUTPUT|NOOUTPUT", "Wi-Fi interface status, SSID, and signal quality via WLAN API." },
     { "PATH", "OUTPUT|NOOUTPUT", "Lists PATH entries and flags missing/invalid directories." },
     { "USB", "TOP|FULL|OUTPUT|NOOUTPUT", "Connected USB devices via SetupDiGetClassDevsA (setupapi.lib)." },
-    { "BLUETOOTH", "TOP|FULL|OUTPUT|NOOUTPUT", "Local Bluetooth radios and paired/connected devices (bthprops.lib)." }
+    { "BLUETOOTH", "TOP|FULL|OUTPUT|NOOUTPUT", "Local Bluetooth radios and paired/connected devices (bthprops.lib)." },
+    { "TEMP", "OUTPUT|NOOUTPUT", "Active temp paths, free space, and Windows known folders." },
+    { "TPM", "OUTPUT|NOOUTPUT", "Trusted Platform Module (TPM) presence, version, and interface." },
+    { "SMB", "OUTPUT|NOOUTPUT", "Active SMB sessions and open shared files via NetSessionEnum/NetFileEnum." },
+    { "SECUREBOOT", "OUTPUT|NOOUTPUT", "Firmware type (UEFI/BIOS) and Secure Boot state." }
 };
 
 const ShowOptionDefinition *FindShowOption(const char *name, bool *ambiguous) {
@@ -4287,6 +4291,10 @@ int ShowCmd_ExecuteCore(ICommand *self, ExecutionContext *ctx, int argc, char **
     if (_stricmp(sub, "PATH") == 0)     return SysInfo_ShowPath(ctx, argc, argv, quals);
     if (_stricmp(sub, "USB") == 0)      return SysInfo_ShowUsb(ctx, argc, argv, quals);
     if (MatchesPrefix(sub, "BLUETOOTH")) return SysInfo_ShowBluetooth(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "TEMP"))      return SysInfo_ShowTemp(ctx, argc, argv, quals);
+    if (_stricmp(sub, "TPM") == 0)       return SysInfo_ShowTpm(ctx, argc, argv, quals);
+    if (_stricmp(sub, "SMB") == 0)       return SysInfo_ShowSmb(ctx, argc, argv, quals);
+    if (MatchesPrefix(sub, "SECUREBOOT")) return SysInfo_ShowSecureBoot(ctx, argc, argv, quals);
 
     if (MatchesPrefix(sub, "LICENSE")) {
         return ShowLicenseStatus(ctx, option, argc, argv, quals);

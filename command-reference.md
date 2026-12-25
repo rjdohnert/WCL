@@ -628,8 +628,8 @@
 ---
 
 ### PIPE
-**Syntax:** `PIPE command-1 | command-2 [ | command-3 ... ]`  
-**Summary:** Executes pipelined DCL commands with standard I/O redirection.  
+**Syntax:** `[PIPE] command-1 | command-2 [ | command-3 ... ]`  
+**Summary:** Executes pipelined DCL commands with standard I/O redirection. Bare pipelines (e.g., `DIRECTORY | WC`) work directly without the `PIPE` prefix, and per-stage qualifiers are preserved.  
 * **Operators:**  
   * `|` — Connects standard output of stage $N$ to standard input of stage $N+1$.  
   * `;` — Sequential command execution.  
@@ -1084,6 +1084,10 @@ Lists the top processes sorted descending by open Win32 handle count via `GetPro
 | `SHOW PATH` | — | Splits `PATH` and flags `[OK]` vs `[MISSING]` directories |
 | `SHOW USB` | `[/TOP=n] [/FULL]` | Connected USB devices via `SetupDiGetClassDevsA` (`setupapi.lib`) |
 | `SHOW BLUETOOTH` | `[/TOP=n] [/FULL]` | Local Bluetooth radios and paired/connected devices (`bthprops.lib`) |
+| `SHOW TEMP` | — | Active temp paths, free space, and Windows known folders (`SHGetKnownFolderPath`) |
+| `SHOW TPM` | — | TPM presence, spec version, interface type, and revision (dynamic `tbs.dll` → `Tbsi_GetDeviceInfo`) |
+| `SHOW SMB` | — | Active SMB sessions and open shared files (`NetSessionEnum` / `NetFileEnum`, `netapi32.lib`) |
+| `SHOW SECUREBOOT` | — | Firmware type (`GetFirmwareType`: UEFI/BIOS) and `UEFISecureBootEnabled` registry state |
 
 ### Native Pure-Win32 `SET` Extensions (Zero PowerShell / Zero External Wrappers)
 | Command | Arguments & Qualifiers | Win32 API |
@@ -1100,6 +1104,8 @@ Lists the top processes sorted descending by open Win32 handle count via `GetPro
 | `SET POWER` | `<BALANCED\|HIGH\|SAVER> [/DRYRUN] [/CONFIRM]` | `PowerSetActiveScheme` (`powrprof.lib`) |
 | `SET SCHEDULE` | `<task> <ENABLE\|DISABLE\|RUN\|STOP\|DELETE> [/DRYRUN] [/CONFIRM]` | Native Task Scheduler COM (`ITaskService` / `IRegisteredTask`) |
 | `SET USER` | `<username> <ENABLE\|DISABLE> [/DRYRUN] [/CONFIRM]` | `NetUserGetInfo` / `NetUserSetInfo` (`UF_ACCOUNTDISABLE`, `netapi32.lib`) |
+| `SET SERVICES` | `<name> <START\|STOP\|AUTO\|MANUAL\|DISABLED> [/DRYRUN] [/CONFIRM]` | `OpenSCManagerA` / `OpenServiceA` / `StartServiceA` / `ControlService` / `ChangeServiceConfigA` (`advapi32.lib`) |
+| `SET PROXY` | `<host:port\|OFF> [/BYPASS=list] [/DRYRUN] [/CONFIRM]` | Registry `HKCU\...\Internet Settings` + dynamic `wininet.dll` → `InternetSetOptionA` |
 
 ---
 

@@ -723,6 +723,12 @@ int SetCmd_Execute(ICommand *self, ExecutionContext *ctx, int argc, char **argv,
     if (argc > 1 && _stricmp(argv[1], "USER") == 0) {
         return SysInfo_SetUser(ctx, argc, argv, quals);
     }
+    if (argc > 1 && strlen(argv[1]) >= 4 && (MatchesPrefix(argv[1], "SERVICES") || _stricmp(argv[1], "SERVICE") == 0)) {
+        return SysInfo_SetServices(ctx, argc, argv, quals);
+    }
+    if (argc > 1 && strlen(argv[1]) >= 4 && MatchesPrefix(argv[1], "PROXY")) {
+        return SysInfo_SetProxy(ctx, argc, argv, quals);
+    }
 
     /* SET CONTROL[=(Y,T)] / SET NOCONTROL[=(Y,T)] */
     if (argc > 1 && strlen(argv[1]) >= 3 &&

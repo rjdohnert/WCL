@@ -355,6 +355,7 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
             allowed[allowed_count++] = "NEW";
             allowed[allowed_count++] = "GENERATE";
             allowed[allowed_count++] = "DOMAIN";
+            allowed[allowed_count++] = "BYPASS";
             allowed[allowed_count++] = "LOG";
             supports_log = true;
         }
@@ -1040,7 +1041,8 @@ bool QualifierList_Validate(QualifierList *quals, ICommand *cmd, ExecutionContex
             MatchesPrefix(name, "LOCATION") || MatchesPrefix(name, "REGION") ||
             MatchesPrefix(name, "PAYLOAD") ||
             MatchesPrefix(name, "METHOD") || MatchesPrefix(name, "HEADER") ||
-            MatchesPrefix(name, "PROXY") || MatchesPrefix(name, "LOG_FILE") ||
+            MatchesPrefix(name, "PROXY") || MatchesPrefix(name, "BYPASS") ||
+            MatchesPrefix(name, "LOG_FILE") ||
             MatchesPrefix(name, "SECURITY")) {
             value_allowed = true;
         }

@@ -25,6 +25,10 @@ int SysInfo_ShowWifi(ExecutionContext *ctx, int argc, char **argv, QualifierList
 int SysInfo_ShowPath(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 int SysInfo_ShowUsb(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 int SysInfo_ShowBluetooth(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_ShowTemp(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_ShowTpm(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_ShowSmb(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_ShowSecureBoot(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 
 /* Native pure-Win32 SET handlers (zero external tools / zero PowerShell) */
 int SysInfo_SetClipboard(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
@@ -39,5 +43,7 @@ int SysInfo_SetReadonly(ExecutionContext *ctx, int argc, char **argv, QualifierL
 int SysInfo_SetPower(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 int SysInfo_SetSchedule(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 int SysInfo_SetUser(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_SetServices(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
+int SysInfo_SetProxy(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals);
 
 #endif
