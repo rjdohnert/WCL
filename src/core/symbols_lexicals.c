@@ -130,7 +130,42 @@ typedef enum LexicalFunction {
     LEXICAL_GETENV,
     LEXICAL_HOSTNAME,
     LEXICAL_RESOLVE,
-    LEXICAL_TIMESTAMP
+    LEXICAL_TIMESTAMP,
+    LEXICAL_CONTEXT,
+    LEXICAL_CSID,
+    LEXICAL_SETPRV,
+    LEXICAL_LOWER,
+    LEXICAL_UPPER,
+    LEXICAL_STARTSWITH,
+    LEXICAL_ENDSWITH,
+    LEXICAL_CONTAINS,
+    LEXICAL_REVERSE,
+    LEXICAL_PAD,
+    LEXICAL_REPEAT,
+    LEXICAL_INDEX,
+    LEXICAL_IS_DIR,
+    LEXICAL_IS_FILE,
+    LEXICAL_BASENAME,
+    LEXICAL_DIRNAME,
+    LEXICAL_EXTNAME,
+    LEXICAL_JOIN_PATH,
+    LEXICAL_READ_ALL,
+    LEXICAL_FILE_TIME,
+    LEXICAL_DISK_FREE,
+    LEXICAL_DISK_TOTAL,
+    LEXICAL_HEX,
+    LEXICAL_DEC,
+    LEXICAL_MIN,
+    LEXICAL_MAX,
+    LEXICAL_ABS,
+    LEXICAL_CLAMP,
+    LEXICAL_URLDECODE,
+    LEXICAL_HTML_ESCAPE,
+    LEXICAL_IS_ADMIN,
+    LEXICAL_EXIT_CODE,
+    LEXICAL_OS_VERSION,
+    LEXICAL_ARCH,
+    LEXICAL_SHA256_STR
 } LexicalFunction;
 
 bool ExpandSymbolsInternal(ExecutionContext *ctx, const char *source, char *dest,
@@ -569,6 +604,58 @@ static bool LexHashFile(const char *path, const char *alg_name, char *hex_out, s
     FreeLibrary(hB);
     fclose(f);
     return ok;
+}
+
+static bool LexHashBytes(const unsigned char *data, size_t data_len, LPCWSTR walg, char *hex_out, size_t hex_cap) {
+    HMODULE hB = LoadLibraryA("bcrypt.dll");
+    if (!hB) return false;
+    PFN_BCryptOpenAlgorithmProvider pOpen = (PFN_BCryptOpenAlgorithmProvider)GetProcAddress(hB, "BCryptOpenAlgorithmProvider");
+    PFN_BCryptCloseAlgorithmProvider pClose = (PFN_BCryptCloseAlgorithmProvider)GetProcAddress(hB, "BCryptCloseAlgorithmProvider");
+    PFN_BCryptGetProperty pGetProp = (PFN_BCryptGetProperty)GetProcAddress(hB, "BCryptGetProperty");
+    PFN_BCryptCreateHash pCreate = (PFN_BCryptCreateHash)GetProcAddress(hB, "BCryptCreateHash");
+    PFN_BCryptHashData pData = (PFN_BCryptHashData)GetProcAddress(hB, "BCryptHashData");
+    PFN_BCryptFinishHash pFinish = (PFN_BCryptFinishHash)GetProcAddress(hB, "BCryptFinishHash");
+    PFN_BCryptDestroyHash pDestroy = (PFN_BCryptDestroyHash)GetProcAddress(hB, "BCryptDestroyHash");
+    if (!pOpen || !pClose || !pGetProp || !pCreate || !pData || !pFinish || !pDestroy) {
+        FreeLibrary(hB);
+        return false;
+    }
+    PVOID hAlg = NULL, hHash = NULL;
+    bool ok = false;
+    if (pOpen(&hAlg, walg, NULL, 0) == 0) {
+        ULONG obj_len = 0, hash_len = 0, res = 0;
+        if (pGetProp(hAlg, L"ObjectLength", (PUCHAR)&obj_len, sizeof(obj_len), &res, 0) == 0 &&
+            pGetProp(hAlg, L"HashDigestLength", (PUCHAR)&hash_len, sizeof(hash_len), &res, 0) == 0 &&
+            hash_len * 2 + 1 <= hex_cap) {
+            PUCHAR obj = (PUCHAR)malloc(obj_len);
+            PUCHAR digest = (PUCHAR)malloc(hash_len);
+            if (obj && digest && pCreate(hAlg, &hHash, obj, obj_len, NULL, 0, 0) == 0) {
+                if ((data_len == 0 || pData(hHash, (PUCHAR)data, (ULONG)data_len, 0) == 0) &&
+                    pFinish(hHash, digest, hash_len, 0) == 0) {
+                    static const char hd[] = "0123456789abcdef";
+                    for (ULONG i = 0; i < hash_len; ++i) {
+                        hex_out[i * 2] = hd[(digest[i] >> 4) & 0xF];
+                        hex_out[i * 2 + 1] = hd[digest[i] & 0xF];
+                    }
+                    hex_out[hash_len * 2] = '\0';
+                    ok = true;
+                }
+                pDestroy(hHash);
+            }
+            free(obj);
+            free(digest);
+        }
+        pClose(hAlg, 0);
+    }
+    FreeLibrary(hB);
+    return ok;
+}
+
+static int LexHexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
 static bool EvaluateLexicalFunction(ExecutionContext *ctx, LexicalFunction function,
@@ -2027,6 +2114,407 @@ static bool EvaluateLexicalFunction(ExecutionContext *ctx, LexicalFunction funct
         snprintf(result, capacity, "%lld", (long long)time(NULL));
         return true;
     }
+    if (function == LEXICAL_CONTEXT && argument_count >= 4 && argument_count <= 5) {
+        /* F$CONTEXT(type, ctx_symbol, item, value [, qual]) */
+        const char *sym_name = arguments[1];
+        char trimmed[128] = "";
+        CopyString(trimmed, sizeof(trimmed), sym_name);
+        char *s = trimmed;
+        while (*s && (isspace((unsigned char)*s) || *s == '"')) s++;
+        size_t sl = strlen(s);
+        while (sl > 0 && (isspace((unsigned char)s[sl - 1]) || s[sl - 1] == '"')) s[--sl] = '\0';
+        char ctx_val[512];
+        snprintf(ctx_val, sizeof(ctx_val), "%s:%s=%s", values[0], values[2], values[3]);
+        if (s[0] && IsValidSymbolName(s)) {
+            SetSymbol(ctx, s, ctx_val);
+        }
+        CopyString(result, capacity, "TRUE");
+        return true;
+    }
+    if (function == LEXICAL_CSID && argument_count == 1) {
+        const char *sym_name = arguments[0];
+        char trimmed[128] = "";
+        CopyString(trimmed, sizeof(trimmed), sym_name);
+        char *s = trimmed;
+        while (*s && (isspace((unsigned char)*s) || *s == '"')) s++;
+        size_t sl = strlen(s);
+        while (sl > 0 && (isspace((unsigned char)s[sl - 1]) || s[sl - 1] == '"')) s[--sl] = '\0';
+        const char *cur = (s[0] && IsValidSymbolName(s)) ? GetSymbol(ctx, s) : NULL;
+        if (cur && strcmp(cur, "DONE") == 0) {
+            result[0] = '\0';
+        } else {
+            if (s[0] && IsValidSymbolName(s)) SetSymbol(ctx, s, "DONE");
+            CopyString(result, capacity, "0");
+        }
+        return true;
+    }
+    if (function == LEXICAL_SETPRV && argument_count == 1) {
+        char list[WCL_MAX_INPUT];
+        CopyString(list, sizeof(list), values[0]);
+        result[0] = '\0';
+        HANDLE hToken = NULL;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+            return true;
+        }
+        char *tok_ctx = NULL;
+        for (char *tok = strtok_s(list, ",; ", &tok_ctx); tok; tok = strtok_s(NULL, ",; ", &tok_ctx)) {
+            bool disable = false;
+            const char *pname = tok;
+            if (_strnicmp(pname, "NO", 2) == 0 && pname[2]) { disable = true; pname += 2; }
+            const char *win_priv = pname;
+            if (_stricmp(pname, "DEBUG") == 0 || _stricmp(pname, "SETPRV") == 0) win_priv = "SeDebugPrivilege";
+            else if (_stricmp(pname, "BACKUP") == 0) win_priv = "SeBackupPrivilege";
+            else if (_stricmp(pname, "RESTORE") == 0) win_priv = "SeRestorePrivilege";
+            else if (_stricmp(pname, "SHUTDOWN") == 0) win_priv = "SeShutdownPrivilege";
+            else if (_stricmp(pname, "TIMEZONE") == 0) win_priv = "SeTimeZonePrivilege";
+            else if (_stricmp(pname, "SYSPRV") == 0) win_priv = "SeIncreaseBasePriorityPrivilege";
+
+            TOKEN_PRIVILEGES tp, prev;
+            DWORD prev_len = sizeof(prev);
+            ZeroMemory(&tp, sizeof(tp));
+            ZeroMemory(&prev, sizeof(prev));
+            if (LookupPrivilegeValueA(NULL, win_priv, &tp.Privileges[0].Luid)) {
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Attributes = disable ? 0 : SE_PRIVILEGE_ENABLED;
+                if (AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(prev), &prev, &prev_len)) {
+                    bool was_enabled = (prev.PrivilegeCount > 0 && (prev.Privileges[0].Attributes & SE_PRIVILEGE_ENABLED));
+                    if (result[0]) AppendString(result, capacity, ",");
+                    if (!was_enabled) AppendString(result, capacity, "NO");
+                    AppendString(result, capacity, pname);
+                }
+            }
+        }
+        CloseHandle(hToken);
+        return true;
+    }
+    if (function == LEXICAL_LOWER && argument_count == 1) {
+        size_t i = 0;
+        for (; values[0][i] && i + 1 < capacity; ++i) {
+            result[i] = (char)tolower((unsigned char)values[0][i]);
+        }
+        result[i] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_UPPER && argument_count == 1) {
+        size_t i = 0;
+        for (; values[0][i] && i + 1 < capacity; ++i) {
+            result[i] = (char)toupper((unsigned char)values[0][i]);
+        }
+        result[i] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_STARTSWITH && argument_count == 2) {
+        size_t plen = strlen(values[1]);
+        CopyString(result, capacity, (strncmp(values[0], values[1], plen) == 0) ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_ENDSWITH && argument_count == 2) {
+        size_t slen = strlen(values[0]), plen = strlen(values[1]);
+        bool match = (plen <= slen && strcmp(values[0] + slen - plen, values[1]) == 0);
+        CopyString(result, capacity, match ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_CONTAINS && argument_count == 2) {
+        CopyString(result, capacity, (strstr(values[0], values[1]) != NULL) ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_REVERSE && argument_count == 1) {
+        size_t len = strlen(values[0]);
+        if (len >= capacity) len = capacity - 1;
+        for (size_t i = 0; i < len; ++i) result[i] = values[0][len - 1 - i];
+        result[len] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_PAD && (argument_count == 2 || argument_count == 3)) {
+        long long width = 0;
+        if (!ParseLexicalInteger(values[1], &width)) return false;
+        char pad_ch = (argument_count == 3 && values[2][0]) ? values[2][0] : ' ';
+        bool left = (width < 0);
+        size_t target = (size_t)(left ? -width : width);
+        if (target >= capacity) target = capacity - 1;
+        size_t slen = strlen(values[0]);
+        if (slen >= target) {
+            CopyString(result, capacity, values[0]);
+        } else {
+            size_t pad = target - slen;
+            if (left) {
+                memset(result, pad_ch, pad);
+                memcpy(result + pad, values[0], slen);
+            } else {
+                memcpy(result, values[0], slen);
+                memset(result + slen, pad_ch, pad);
+            }
+            result[target] = '\0';
+        }
+        return true;
+    }
+    if (function == LEXICAL_REPEAT && argument_count == 2) {
+        long long count = 0;
+        if (!ParseLexicalInteger(values[1], &count) || count < 0) return false;
+        size_t slen = strlen(values[0]), w = 0;
+        for (long long i = 0; i < count && slen > 0; ++i) {
+            if (w + slen >= capacity) break;
+            memcpy(result + w, values[0], slen);
+            w += slen;
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_INDEX && argument_count == 3) {
+        const char *delim = values[0], *str = values[1], *item = values[2];
+        size_t dlen = strlen(delim);
+        long long found = -1;
+        if (dlen > 0) {
+            const char *p = str;
+            long long idx = 0;
+            for (;;) {
+                const char *sep = strstr(p, delim);
+                size_t tok_len = sep ? (size_t)(sep - p) : strlen(p);
+                if (strlen(item) == tok_len && strncmp(p, item, tok_len) == 0) {
+                    found = idx;
+                    break;
+                }
+                if (!sep) break;
+                p = sep + dlen;
+                idx++;
+            }
+        }
+        snprintf(result, capacity, "%lld", found);
+        return true;
+    }
+    if (function == LEXICAL_IS_DIR && argument_count == 1) {
+        DWORD attrs = GetFileAttributesA(values[0]);
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            char path[MAX_PATH];
+            if (ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) {
+                attrs = GetFileAttributesA(path);
+            }
+        }
+        CopyString(result, capacity, (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_IS_FILE && argument_count == 1) {
+        char path[MAX_PATH];
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) {
+            CopyString(path, sizeof(path), values[0]);
+        }
+        DWORD attrs = GetFileAttributesA(path);
+        CopyString(result, capacity, (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_BASENAME && argument_count == 1) {
+        const char *p = values[0];
+        const char *s1 = strrchr(p, '\\'), *s2 = strrchr(p, '/');
+        const char *base = (s2 && (!s1 || s2 > s1)) ? s2 + 1 : (s1 ? s1 + 1 : p);
+        CopyString(result, capacity, base);
+        return true;
+    }
+    if (function == LEXICAL_DIRNAME && argument_count == 1) {
+        const char *p = values[0];
+        const char *s1 = strrchr(p, '\\'), *s2 = strrchr(p, '/');
+        const char *sep = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+        if (!sep) CopyString(result, capacity, ".");
+        else if (sep == p) CopyString(result, capacity, "\\");
+        else {
+            size_t len = (size_t)(sep - p);
+            if (len >= capacity) len = capacity - 1;
+            memcpy(result, p, len);
+            result[len] = '\0';
+        }
+        return true;
+    }
+    if (function == LEXICAL_EXTNAME && argument_count == 1) {
+        const char *p = values[0];
+        const char *s1 = strrchr(p, '\\'), *s2 = strrchr(p, '/');
+        const char *base = (s2 && (!s1 || s2 > s1)) ? s2 + 1 : (s1 ? s1 + 1 : p);
+        const char *dot = strrchr(base, '.');
+        CopyString(result, capacity, dot ? dot : "");
+        return true;
+    }
+    if (function == LEXICAL_JOIN_PATH && argument_count == 2) {
+        const char *a = values[0], *b = values[1];
+        size_t alen = strlen(a);
+        while (*b == '\\' || *b == '/') b++;
+        bool a_has_sep = (alen > 0 && (a[alen - 1] == '\\' || a[alen - 1] == '/'));
+        if (alen == 0) CopyString(result, capacity, b);
+        else if (!b[0]) CopyString(result, capacity, a);
+        else snprintf(result, capacity, "%s%s%s", a, a_has_sep ? "" : "\\", b);
+        return true;
+    }
+    if (function == LEXICAL_READ_ALL && argument_count == 1) {
+        char path[MAX_PATH];
+        result[0] = '\0';
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) return true;
+        FILE *f = NULL;
+        if (fopen_s(&f, path, "rb") == 0 && f) {
+            size_t n = fread(result, 1, capacity - 1, f);
+            result[n] = '\0';
+            fclose(f);
+        }
+        return true;
+    }
+    if (function == LEXICAL_FILE_TIME && (argument_count == 1 || argument_count == 2)) {
+        char path[MAX_PATH];
+        const char *which = (argument_count == 2) ? values[1] : "MODIFIED";
+        result[0] = '\0';
+        if (!ResolveFileSpecification(ctx, values[0], false, path, sizeof(path))) return true;
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+            FILETIME ft = fad.ftLastWriteTime;
+            if (_stricmp(which, "CREATED") == 0) ft = fad.ftCreationTime;
+            else if (_stricmp(which, "ACCESSED") == 0) ft = fad.ftLastAccessTime;
+            FILETIME lft;
+            SYSTEMTIME st;
+            if (FileTimeToLocalFileTime(&ft, &lft) && FileTimeToSystemTime(&lft, &st)) {
+                snprintf(result, capacity, "%04u-%02u-%02u %02u:%02u:%02u",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            }
+        }
+        return true;
+    }
+    if ((function == LEXICAL_DISK_FREE || function == LEXICAL_DISK_TOTAL) && argument_count == 1) {
+        ULARGE_INTEGER free_avail, total_bytes, total_free;
+        if (GetDiskFreeSpaceExA(values[0][0] ? values[0] : ".", &free_avail, &total_bytes, &total_free)) {
+            ULONGLONG v = (function == LEXICAL_DISK_FREE) ? free_avail.QuadPart : total_bytes.QuadPart;
+            snprintf(result, capacity, "%llu", (unsigned long long)v);
+        } else {
+            CopyString(result, capacity, "0");
+        }
+        return true;
+    }
+    if (function == LEXICAL_HEX && argument_count == 1) {
+        long long v = 0;
+        if (!ParseLexicalInteger(values[0], &v)) return false;
+        snprintf(result, capacity, "%llX", (unsigned long long)v);
+        return true;
+    }
+    if (function == LEXICAL_DEC && argument_count == 1) {
+        const char *p = values[0];
+        while (isspace((unsigned char)*p)) p++;
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+        else if (p[0] == '%') p++;
+        long long val = 0;
+        while (*p) {
+            int d = LexHexDigit(*p++);
+            if (d < 0) break;
+            val = (val << 4) | d;
+        }
+        snprintf(result, capacity, "%lld", val);
+        return true;
+    }
+    if (function == LEXICAL_MIN && argument_count == 2) {
+        long long a = 0, b = 0;
+        if (!ParseLexicalInteger(values[0], &a) || !ParseLexicalInteger(values[1], &b)) return false;
+        snprintf(result, capacity, "%lld", (a < b) ? a : b);
+        return true;
+    }
+    if (function == LEXICAL_MAX && argument_count == 2) {
+        long long a = 0, b = 0;
+        if (!ParseLexicalInteger(values[0], &a) || !ParseLexicalInteger(values[1], &b)) return false;
+        snprintf(result, capacity, "%lld", (a > b) ? a : b);
+        return true;
+    }
+    if (function == LEXICAL_ABS && argument_count == 1) {
+        long long a = 0;
+        if (!ParseLexicalInteger(values[0], &a)) return false;
+        snprintf(result, capacity, "%lld", (a < 0) ? -a : a);
+        return true;
+    }
+    if (function == LEXICAL_CLAMP && argument_count == 3) {
+        long long v = 0, lo = 0, hi = 0;
+        if (!ParseLexicalInteger(values[0], &v) ||
+            !ParseLexicalInteger(values[1], &lo) ||
+            !ParseLexicalInteger(values[2], &hi)) return false;
+        if (lo > hi) { long long t = lo; lo = hi; hi = t; }
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+        snprintf(result, capacity, "%lld", v);
+        return true;
+    }
+    if (function == LEXICAL_URLDECODE && argument_count == 1) {
+        size_t w = 0;
+        for (const char *p = values[0]; *p && w + 1 < capacity; ) {
+            if (*p == '+') {
+                result[w++] = ' ';
+                p++;
+            } else if (*p == '%' && LexHexDigit(p[1]) >= 0 && LexHexDigit(p[2]) >= 0) {
+                result[w++] = (char)((LexHexDigit(p[1]) << 4) | LexHexDigit(p[2]));
+                p += 3;
+            } else {
+                result[w++] = *p++;
+            }
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_HTML_ESCAPE && argument_count == 1) {
+        size_t w = 0;
+        for (const char *p = values[0]; *p; ++p) {
+            const char *rep = NULL;
+            if (*p == '&') rep = "&amp;";
+            else if (*p == '<') rep = "&lt;";
+            else if (*p == '>') rep = "&gt;";
+            else if (*p == '"') rep = "&quot;";
+            else if (*p == '\'') rep = "&#39;";
+            if (rep) {
+                size_t rl = strlen(rep);
+                if (w + rl >= capacity) break;
+                memcpy(result + w, rep, rl);
+                w += rl;
+            } else {
+                if (w + 1 >= capacity) break;
+                result[w++] = *p;
+            }
+        }
+        result[w] = '\0';
+        return true;
+    }
+    if (function == LEXICAL_IS_ADMIN && argument_count == 0) {
+        BOOL is_admin = FALSE;
+        HANDLE hToken = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            TOKEN_ELEVATION elev;
+            DWORD sz = sizeof(elev);
+            if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &sz)) {
+                is_admin = (elev.TokenIsElevated != 0);
+            }
+            CloseHandle(hToken);
+        }
+        CopyString(result, capacity, is_admin ? "TRUE" : "FALSE");
+        return true;
+    }
+    if (function == LEXICAL_EXIT_CODE && argument_count == 0) {
+        snprintf(result, capacity, "%lu", (unsigned long)ctx->last_status);
+        return true;
+    }
+    if (function == LEXICAL_OS_VERSION && argument_count == 0) {
+        char cur_ver[32] = "10.0";
+        char build[32] = "0";
+        DWORD sz = sizeof(cur_ver);
+        RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            "CurrentVersion", RRF_RT_REG_SZ, NULL, cur_ver, &sz);
+        sz = sizeof(build);
+        RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            "CurrentBuildNumber", RRF_RT_REG_SZ, NULL, build, &sz);
+        snprintf(result, capacity, "%s.%s", cur_ver, build);
+        return true;
+    }
+    if (function == LEXICAL_ARCH && argument_count == 0) {
+        SYSTEM_INFO si;
+        GetNativeSystemInfo(&si);
+        const char *arch = "unknown";
+        if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64) arch = "x64";
+        else if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64) arch = "ARM64";
+        else if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL) arch = "x86";
+        CopyString(result, capacity, arch);
+        return true;
+    }
+    if (function == LEXICAL_SHA256_STR && argument_count == 1) {
+        if (!LexHashBytes((const unsigned char*)values[0], strlen(values[0]), L"SHA256", result, capacity)) {
+            result[0] = '\0';
+        }
+        return true;
+    }
     return false;
 }
 
@@ -2106,6 +2594,42 @@ bool ExpandSymbolsInternal(ExecutionContext *ctx, const char *source, char *dest
             else if (_stricmp(name, "HOSTNAME") == 0) function = LEXICAL_HOSTNAME;
             else if (_stricmp(name, "RESOLVE") == 0) function = LEXICAL_RESOLVE;
             else if (_stricmp(name, "TIMESTAMP") == 0) function = LEXICAL_TIMESTAMP;
+            else if (_stricmp(name, "CONTEXT") == 0) function = LEXICAL_CONTEXT;
+            else if (_stricmp(name, "CSID") == 0) function = LEXICAL_CSID;
+            else if (_stricmp(name, "SETPRV") == 0) function = LEXICAL_SETPRV;
+            else if (_stricmp(name, "LOWER") == 0) function = LEXICAL_LOWER;
+            else if (_stricmp(name, "UPPER") == 0) function = LEXICAL_UPPER;
+            else if (_stricmp(name, "STARTSWITH") == 0) function = LEXICAL_STARTSWITH;
+            else if (_stricmp(name, "ENDSWITH") == 0) function = LEXICAL_ENDSWITH;
+            else if (_stricmp(name, "CONTAINS") == 0) function = LEXICAL_CONTAINS;
+            else if (_stricmp(name, "REVERSE") == 0) function = LEXICAL_REVERSE;
+            else if (_stricmp(name, "PAD") == 0) function = LEXICAL_PAD;
+            else if (_stricmp(name, "REPEAT") == 0) function = LEXICAL_REPEAT;
+            else if (_stricmp(name, "INDEX") == 0) function = LEXICAL_INDEX;
+            else if (_stricmp(name, "IS_DIR") == 0) function = LEXICAL_IS_DIR;
+            else if (_stricmp(name, "IS_FILE") == 0) function = LEXICAL_IS_FILE;
+            else if (_stricmp(name, "BASENAME") == 0) function = LEXICAL_BASENAME;
+            else if (_stricmp(name, "DIRNAME") == 0) function = LEXICAL_DIRNAME;
+            else if (_stricmp(name, "EXTNAME") == 0) function = LEXICAL_EXTNAME;
+            else if (_stricmp(name, "JOIN_PATH") == 0) function = LEXICAL_JOIN_PATH;
+            else if (_stricmp(name, "READ_ALL") == 0) function = LEXICAL_READ_ALL;
+            else if (_stricmp(name, "FILE_TIME") == 0) function = LEXICAL_FILE_TIME;
+            else if (_stricmp(name, "DISK_FREE") == 0) function = LEXICAL_DISK_FREE;
+            else if (_stricmp(name, "DISK_TOTAL") == 0) function = LEXICAL_DISK_TOTAL;
+            else if (_stricmp(name, "HEX") == 0) function = LEXICAL_HEX;
+            else if (_stricmp(name, "DEC") == 0) function = LEXICAL_DEC;
+            else if (_stricmp(name, "MIN") == 0) function = LEXICAL_MIN;
+            else if (_stricmp(name, "MAX") == 0) function = LEXICAL_MAX;
+            else if (_stricmp(name, "ABS") == 0) function = LEXICAL_ABS;
+            else if (_stricmp(name, "CLAMP") == 0) function = LEXICAL_CLAMP;
+            else if (_stricmp(name, "UUID") == 0) function = LEXICAL_UNIQUE;
+            else if (_stricmp(name, "URLDECODE") == 0) function = LEXICAL_URLDECODE;
+            else if (_stricmp(name, "HTML_ESCAPE") == 0) function = LEXICAL_HTML_ESCAPE;
+            else if (_stricmp(name, "IS_ADMIN") == 0) function = LEXICAL_IS_ADMIN;
+            else if (_stricmp(name, "EXIT_CODE") == 0 || _stricmp(name, "STATUS") == 0) function = LEXICAL_EXIT_CODE;
+            else if (_stricmp(name, "OS_VERSION") == 0) function = LEXICAL_OS_VERSION;
+            else if (_stricmp(name, "ARCH") == 0) function = LEXICAL_ARCH;
+            else if (_stricmp(name, "SHA256_STR") == 0) function = LEXICAL_SHA256_STR;
             else recognized = false;
 
             if (recognized) {

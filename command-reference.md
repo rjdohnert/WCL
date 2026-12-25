@@ -1299,3 +1299,29 @@ Field-splitting stream filter printing selected fields (`$0`..`$N`, `NR`, `NF`) 
 | `F$HOSTNAME()` | DNS/computer hostname |
 | `F$RESOLVE(hostname)` | DNS lookup returning resolved IPv4/IPv6 address |
 | `F$TIMESTAMP()` | Current Unix epoch seconds |
+| `F$CONTEXT(type, ctx_sym, item, val [, qual])` | Stores a context filter for iteration (paired with `F$PID`) |
+| `F$CSID(ctx_sym)` | Returns local cluster node ID (`"0"` standalone) |
+| `F$SETPRV(priv_list)` | Queries/toggles Windows token privileges (`DEBUG`, `BACKUP`, `RESTORE`, `SHUTDOWN`, `TIMEZONE`, `NO*`) |
+| `F$LOWER(string)` / `F$UPPER(string)` | Lowercase / uppercase string conversion |
+| `F$STARTSWITH(str, prefix)` / `F$ENDSWITH(str, suffix)` | Boolean prefix / suffix test (`"TRUE"` / `"FALSE"`) |
+| `F$CONTAINS(str, substr)` | Boolean substring test (`"TRUE"` / `"FALSE"`) |
+| `F$REVERSE(string)` | Reverses a string |
+| `F$PAD(string, width [, char])` | Right-pads (`width > 0`) or left-pads (`width < 0`) a string |
+| `F$REPEAT(string, count)` | Repeats a string `count` times |
+| `F$INDEX(delim, string, item)` | 0-based index of `item` in delimited list (`-1` if missing) |
+| `F$IS_DIR(path)` / `F$IS_FILE(path)` | Checks whether `path` is a directory or regular file |
+| `F$BASENAME(path)` / `F$DIRNAME(path)` / `F$EXTNAME(path)` | Extracts file name, parent directory, or extension |
+| `F$JOIN_PATH(dir, child)` | Joins path segments cleanly with a single backslash |
+| `F$READ_ALL(filespec)` | Reads a small file (up to `WCL_MAX_INPUT`) into a symbol |
+| `F$FILE_TIME(filespec [, "MODIFIED"\|"CREATED"\|"ACCESSED"])` | Formatted local file timestamp (`YYYY-MM-DD HH:MM:SS`) |
+| `F$DISK_FREE(path)` / `F$DISK_TOTAL(path)` | Volume free / total bytes (`GetDiskFreeSpaceExA`) |
+| `F$HEX(int)` / `F$DEC(hex_str)` | Decimal ↔ uppercase hex conversion |
+| `F$MIN(a, b)` / `F$MAX(a, b)` / `F$ABS(n)` / `F$CLAMP(n, lo, hi)` | Integer math helpers |
+| `F$UUID()` | Alias for `F$UNIQUE()` (generates a GUID) |
+| `F$URLDECODE(string)` | Decodes URL percent-encoding and `+` spaces |
+| `F$HTML_ESCAPE(string)` | Escapes `&`, `<`, `>`, `"`, `'` for HTML output |
+| `F$IS_ADMIN()` | Returns `"TRUE"` if running elevated, else `"FALSE"` |
+| `F$EXIT_CODE()` / `F$STATUS()` | Returns last command status (`$STATUS`) |
+| `F$OS_VERSION()` | Windows version/build string (e.g., `6.3.26100`) |
+| `F$ARCH()` | OS/CPU architecture (`x64`, `ARM64`, `x86`) |
+| `F$SHA256_STR(string)` | Computes SHA-256 hex digest of a string directly |
