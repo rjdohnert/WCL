@@ -84,7 +84,7 @@ static const ShowOptionDefinition show_options[] = {
     { "ARP", "TOP|FULL|OUTPUT|NOOUTPUT", "IPv4 and IPv6 neighbor/ARP cache via GetIpNetTable2." },
     { "SHARES", "OUTPUT|NOOUTPUT", "Local SMB shares, types, paths, and remarks via NetShareEnum." },
     { "SESSIONS", "OUTPUT|NOOUTPUT", "Active interactive/RDP and SMB sessions." },
-    { "DRIVERS", "TOP|FULL|OUTPUT|NOOUTPUT", "Loaded kernel drivers and base addresses via EnumDeviceDrivers." },
+    { "DRIVERS", "TOP|FULL|OUTPUT|NOOUTPUT", "PnP devices, bound drivers (INF/version/HWID), and kernel modules." },
     { "EVENTLOG", "COUNT|OUTPUT|NOOUTPUT", "Latest Windows Event Log records (System, Application, Security)." },
     { "POWER", "OUTPUT|NOOUTPUT", "AC/battery status and active Windows power scheme." },
     { "HOSTS", "OUTPUT|NOOUTPUT", "Active non-comment entries from Windows drivers\\etc\\hosts." },

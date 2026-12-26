@@ -15,9 +15,12 @@
 #include <ole2.h>
 #include <oleauto.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <bluetoothapis.h>
 
 #pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "version.lib")
 #pragma comment(lib, "bthprops.lib")
 
 #pragma comment(lib, "crypt32.lib")
@@ -505,28 +508,218 @@ int SysInfo_ShowSessions(ExecutionContext *ctx, int argc, char **argv, Qualifier
 }
 
 /* -------------------------------------------------------------------------
- * 9. SHOW DRIVERS (EnumDeviceDrivers)
+ * 9. SHOW DRIVERS [filter] [/TOP=n] [/FULL] (SetupAPI PnP devices + kernel drivers)
  * ------------------------------------------------------------------------- */
+static void SI_NormalizeDriverPath(const char *raw, char *out, size_t out_sz) {
+    if (!raw || !out || out_sz == 0) return;
+    if (_strnicmp(raw, "\\SystemRoot\\", 12) == 0) {
+        char win_dir[MAX_PATH] = "C:\\Windows";
+        GetWindowsDirectoryA(win_dir, sizeof(win_dir));
+        snprintf(out, out_sz, "%s\\%s", win_dir, raw + 12);
+    } else if (_strnicmp(raw, "\\??\\", 4) == 0) {
+        snprintf(out, out_sz, "%s", raw + 4);
+    } else {
+        snprintf(out, out_sz, "%s", raw);
+    }
+}
+
+static void SI_GetFileVersionStrings(const char *path, char *ver, size_t ver_sz,
+                                     char *desc, size_t desc_sz) {
+    if (ver && ver_sz) ver[0] = '\0';
+    if (desc && desc_sz) desc[0] = '\0';
+    if (!path || !path[0]) return;
+    DWORD handle = 0;
+    DWORD sz = GetFileVersionInfoSizeA(path, &handle);
+    if (sz == 0 || sz > 262144) return;
+    BYTE *data = (BYTE*)malloc(sz);
+    if (!data) return;
+    if (GetFileVersionInfoA(path, handle, sz, data)) {
+        VS_FIXEDFILEINFO *ffi = NULL;
+        UINT ffi_len = 0;
+        if (ver && ver_sz && VerQueryValueA(data, "\\", (LPVOID*)&ffi, &ffi_len) && ffi && ffi_len >= sizeof(*ffi)) {
+            snprintf(ver, ver_sz, "%u.%u.%u.%u",
+                HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+        }
+        if (desc && desc_sz) {
+            struct LANGANDCODEPAGE { WORD wLanguage; WORD wCodePage; } *lpTranslate = NULL;
+            UINT cbTranslate = 0;
+            if (VerQueryValueA(data, "\\VarFileInfo\\Translation", (LPVOID*)&lpTranslate, &cbTranslate) &&
+                cbTranslate >= sizeof(*lpTranslate)) {
+                char sub[64];
+                snprintf(sub, sizeof(sub), "\\StringFileInfo\\%04x%04x\\FileDescription",
+                    lpTranslate[0].wLanguage, lpTranslate[0].wCodePage);
+                char *str_val = NULL;
+                UINT str_len = 0;
+                if (VerQueryValueA(data, sub, (LPVOID*)&str_val, &str_len) && str_val && str_len > 0) {
+                    snprintf(desc, desc_sz, "%s", str_val);
+                }
+            }
+        }
+    }
+    free(data);
+}
+
+static void SI_ReadDriverClassMeta(const char *driver_key, char *inf, size_t inf_sz,
+                                  char *ver, size_t ver_sz, char *date, size_t date_sz,
+                                  char *prov, size_t prov_sz) {
+    if (inf && inf_sz) inf[0] = '\0';
+    if (ver && ver_sz) ver[0] = '\0';
+    if (date && date_sz) date[0] = '\0';
+    if (prov && prov_sz) prov[0] = '\0';
+    if (!driver_key || !driver_key[0]) return;
+    char reg_path[512];
+    snprintf(reg_path, sizeof(reg_path), "SYSTEM\\CurrentControlSet\\Control\\Class\\%s", driver_key);
+    HKEY hk = NULL;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, reg_path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return;
+    if (inf && inf_sz) SI_ReadRegStr(hk, "InfPath", inf, inf_sz);
+    if (ver && ver_sz) SI_ReadRegStr(hk, "DriverVersion", ver, ver_sz);
+    if (date && date_sz) SI_ReadRegStr(hk, "DriverDate", date, date_sz);
+    if (prov && prov_sz) SI_ReadRegStr(hk, "ProviderName", prov, prov_sz);
+    RegCloseKey(hk);
+}
+
 int SysInfo_ShowDrivers(ExecutionContext *ctx, int argc, char **argv, QualifierList *quals) {
-    (void)argc; (void)argv;
-    int top_n = SI_GetTopLimit(quals, 30);
-    LPVOID drivers[1024];
-    DWORD needed = 0;
-    if (!EnumDeviceDrivers(drivers, sizeof(drivers), &needed)) {
-        SI_PrintErr(ctx, "DRVFAIL", "EnumDeviceDrivers failed (error %lu)", GetLastError());
-        return 1;
+    bool full = quals && quals->HasQualifier(quals, "FULL");
+    int top_n = SI_GetTopLimit(quals, full ? 0 : 40);
+    const char *filter = (argc > 2 && argv[2][0] != '/') ? argv[2] : NULL;
+    bool kernel_only = (filter && _stricmp(filter, "KERNEL") == 0);
+    if (kernel_only) filter = (argc > 3 && argv[3][0] != '/') ? argv[3] : NULL;
+
+    int devices_shown = 0;
+    int devices_total = 0;
+    int devices_problem = 0;
+
+    if (!kernel_only) {
+        HDEVINFO hDev = SetupDiGetClassDevsA(NULL, NULL, NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (hDev != INVALID_HANDLE_VALUE) {
+            printf("\nPnP Devices & Bound Drivers%s%s%s:\n",
+                filter ? " (filter: " : "", filter ? filter : "", filter ? ")" : "");
+            if (!full) {
+                printf("  %-34s %-14s %-16s %s\n", "Device", "Class", "Service/Driver", "Status");
+                printf("  %-34s %-14s %-16s %s\n",
+                    "----------------------------------", "--------------", "----------------", "----------");
+            }
+            SP_DEVINFO_DATA dev;
+            dev.cbSize = sizeof(dev);
+            for (DWORD i = 0; SetupDiEnumDeviceInfo(hDev, i, &dev); ++i) {
+                char name[256] = "";
+                char cls[64] = "-";
+                char svc[64] = "-";
+                char mfg[128] = "";
+                char drv_key[128] = "";
+                char hwid[256] = "";
+
+                if (!SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_FRIENDLYNAME, NULL, (PBYTE)name, sizeof(name) - 1, NULL) || !name[0]) {
+                    SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_DEVICEDESC, NULL, (PBYTE)name, sizeof(name) - 1, NULL);
+                }
+                if (!name[0]) CopyString(name, sizeof(name), "<unnamed device>");
+                SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_CLASS, NULL, (PBYTE)cls, sizeof(cls) - 1, NULL);
+                if (!cls[0]) CopyString(cls, sizeof(cls), "-");
+                SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_SERVICE, NULL, (PBYTE)svc, sizeof(svc) - 1, NULL);
+                if (!svc[0]) CopyString(svc, sizeof(svc), "-");
+                SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_MFG, NULL, (PBYTE)mfg, sizeof(mfg) - 1, NULL);
+                SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_DRIVER, NULL, (PBYTE)drv_key, sizeof(drv_key) - 1, NULL);
+                SetupDiGetDeviceRegistryPropertyA(hDev, &dev, SPDRP_HARDWAREID, NULL, (PBYTE)hwid, sizeof(hwid) - 1, NULL);
+
+                char inf[64] = "", drv_ver[64] = "", drv_date[32] = "", drv_prov[128] = "";
+                if (full && drv_key[0]) {
+                    SI_ReadDriverClassMeta(drv_key, inf, sizeof(inf), drv_ver, sizeof(drv_ver),
+                        drv_date, sizeof(drv_date), drv_prov, sizeof(drv_prov));
+                }
+
+                if (filter && filter[0] &&
+                    !SI_ContainsCI(name, filter) &&
+                    !SI_ContainsCI(cls, filter) &&
+                    !SI_ContainsCI(svc, filter) &&
+                    !SI_ContainsCI(mfg, filter) &&
+                    !SI_ContainsCI(inf, filter)) {
+                    continue;
+                }
+
+                ULONG dn_status = 0, dn_problem = 0;
+                char status_str[32] = "OK";
+                if (CM_Get_DevNode_Status(&dn_status, &dn_problem, dev.DevInst, 0) == CR_SUCCESS) {
+                    if (dn_problem != 0) {
+                        devices_problem++;
+                        if (dn_problem == CM_PROB_DISABLED) CopyString(status_str, sizeof(status_str), "Disabled");
+                        else snprintf(status_str, sizeof(status_str), "ERR=%lu", (unsigned long)dn_problem);
+                    } else if (!(dn_status & DN_STARTED) && (dn_status & DN_HAS_PROBLEM)) {
+                        CopyString(status_str, sizeof(status_str), "Problem");
+                    }
+                }
+
+                devices_total++;
+                if (top_n > 0 && devices_shown >= top_n) continue;
+                devices_shown++;
+
+                if (full) {
+                    printf("\n  Device:       %s\n", name);
+                    printf("    Class:      %-18s Service: %s\n", cls, svc);
+                    printf("    Status:     %-18s Manufacturer: %s\n", status_str, mfg[0] ? mfg : "-");
+                    if (inf[0] || drv_ver[0] || drv_date[0] || drv_prov[0]) {
+                        printf("    Driver:     INF=%s  Version=%s  Date=%s  Provider=%s\n",
+                            inf[0] ? inf : "-", drv_ver[0] ? drv_ver : "-",
+                            drv_date[0] ? drv_date : "-", drv_prov[0] ? drv_prov : "-");
+                    }
+                    if (hwid[0]) printf("    HardwareID: %s\n", hwid);
+                } else {
+                    printf("  %-34.34s %-14.14s %-16.16s %s\n", name, cls, svc, status_str);
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hDev);
+            printf("\nDevices shown: %d of %d (%d with problems)\n", devices_shown, devices_total, devices_problem);
+            if (!full && devices_total > devices_shown) {
+                printf("  Tip: use SHOW DRIVERS /FULL for INF/version/provider/HWID, or /TOP=0 for all devices.\n");
+            }
+        } else {
+            SI_PrintErr(ctx, "DRVFAIL", "SetupDiGetClassDevsA failed (error %lu)", GetLastError());
+        }
     }
-    DWORD count = needed / sizeof(drivers[0]);
-    DWORD show = (top_n > 0 && (DWORD)top_n < count) ? (DWORD)top_n : count;
-    printf("\nLoaded Kernel Drivers (%lu of %lu):\n", show, count);
-    printf("  %-18s %s\n", "Base Address", "Driver Name");
-    printf("  %-18s %s\n", "------------------", "----------------------------");
-    for (DWORD i = 0; i < show; ++i) {
-        char name[MAX_PATH] = "<unknown>";
-        GetDeviceDriverBaseNameA(drivers[i], name, sizeof(name));
-        printf("  0x%016llX %s\n", (unsigned long long)(uintptr_t)drivers[i], name);
+
+    if (full || kernel_only) {
+        LPVOID drivers[1024];
+        DWORD needed = 0;
+        if (!EnumDeviceDrivers(drivers, sizeof(drivers), &needed)) {
+            SI_PrintErr(ctx, "DRVFAIL", "EnumDeviceDrivers failed (error %lu)", GetLastError());
+            return devices_total > 0 ? 0 : 1;
+        }
+        DWORD count = needed / sizeof(drivers[0]);
+        int k_shown = 0, k_matched = 0;
+        printf("\nLoaded Kernel Modules:\n");
+        printf("  %-18s %-20s %-14s %s\n", "Base Address", "Module", "Version", "Description / Path");
+        printf("  %-18s %-20s %-14s %s\n",
+            "------------------", "--------------------", "--------------", "--------------------------------");
+        for (DWORD i = 0; i < count; ++i) {
+            char name[MAX_PATH] = "<unknown>";
+            char raw_path[MAX_PATH] = "";
+            char path[MAX_PATH] = "";
+            char ver[48] = "-";
+            char desc[128] = "";
+            GetDeviceDriverBaseNameA(drivers[i], name, sizeof(name));
+            if (GetDeviceDriverFileNameA(drivers[i], raw_path, sizeof(raw_path))) {
+                SI_NormalizeDriverPath(raw_path, path, sizeof(path));
+                SI_GetFileVersionStrings(path, ver, sizeof(ver), desc, sizeof(desc));
+            }
+            if (filter && filter[0] &&
+                !SI_ContainsCI(name, filter) &&
+                !SI_ContainsCI(desc, filter) &&
+                !SI_ContainsCI(path, filter)) {
+                continue;
+            }
+            k_matched++;
+            if (top_n > 0 && k_shown >= top_n) continue;
+            k_shown++;
+            printf("  0x%016llX %-20.20s %-14.14s %s\n",
+                (unsigned long long)(uintptr_t)drivers[i],
+                name,
+                ver[0] ? ver : "-",
+                desc[0] ? desc : (path[0] ? path : "-"));
+        }
+        printf("\nKernel modules shown: %d of %d (%lu total loaded)\n\n", k_shown, k_matched, (unsigned long)count);
+    } else {
+        printf("  Tip: use SHOW DRIVERS KERNEL for loaded kernel modules.\n\n");
     }
-    printf("\nTotal: %lu driver(s)\n\n", count);
     return 0;
 }
 

@@ -1291,6 +1291,11 @@ static void Iris_RunInteractive(EditorBuffer *buf) {
     char frame_buf[32768];
     setvbuf(stdout, frame_buf, _IOFBF, sizeof(frame_buf));
 
+    /* Switch to the alternate screen buffer so IRIS never leaves UI artifacts
+       in the main terminal viewport or scrollback buffer on exit. */
+    fputs("\x1b[?1049h\x1b[2J\x1b[H", stdout);
+    fflush(stdout);
+
     g_buffers[0] = buf;
     g_buffer_count = 1;
     g_active_buffer = 0;
@@ -1687,7 +1692,8 @@ static void Iris_RunInteractive(EditorBuffer *buf) {
     g_buffer_count = 0;
     g_active_buffer = 0;
 
-    fputs("\x1b[?25h\x1b[2J\x1b[H", stdout);
+    /* Reset attributes, clear the alternate buffer, restore main screen & cursor */
+    fputs("\x1b[0m\x1b[2J\x1b[H\x1b[?1049l\x1b[?25h", stdout);
     fflush(stdout);
     setvbuf(stdout, NULL, _IONBF, 0);
     SetConsoleMode(hIn, orig_in_mode);
